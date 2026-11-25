@@ -2501,8 +2501,16 @@ export class SmartReframeService {
           (outputLabel ? `[${outputLabel}]` : '')
         );
       }
+      // scale=-1:H fixes height=H and ignores force_original_aspect_ratio=increase
+      // for width, so sources narrower than the panel (aspect < W/H, e.g. portrait
+      // or square) scale to width < W and fail crop=W:H. Keep scale=-1:H for
+      // panel-wider/landscape sources and scale=W:H:increase for narrower sources.
+      const isWiderThanPanel = sourceWidth * halfHeight >= canvasWidth * sourceHeight;
+      const scaleFilter = isWiderThanPanel
+        ? `scale=-1:${halfHeight}:force_original_aspect_ratio=increase`
+        : `scale=${canvasWidth}:${halfHeight}:force_original_aspect_ratio=increase`;
       return (
-        `[${inputLabel}]scale=-1:${halfHeight}:force_original_aspect_ratio=increase,` +
+        `[${inputLabel}]${scaleFilter},` +
         `crop=${canvasWidth}:${halfHeight}:'${cropXExpr(spkXClamped)}':(in_h-out_h)/2` +
         (outputLabel ? `[${outputLabel}]` : '')
       );
