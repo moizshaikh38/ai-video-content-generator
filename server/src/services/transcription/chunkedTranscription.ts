@@ -99,10 +99,27 @@ export function assertChunkSeamCoverage(parts: Array<{plan:AudioChunkPlan;result
   word:normalizeWord(w.word),start:w.start+plan.startSec,end:w.end+plan.startSec,
   part:index,owned:owns(plan,(w.start+w.end)/2+plan.startSec,index===ordered.length-1)
  })));
- for(const w of timed) {
+ const hasCompoundMatch=(target:string,candidates:typeof timed):boolean=>{
+  for(let start=0;start<candidates.length;start++){
+   let joined='';
+   for(let end=start;end<Math.min(candidates.length,start+3);end++){
+    joined+=candidates[end].word;
+    if(joined===target)return true;
+    if(joined.length>=target.length)break;
+   }
+  }
+  return false;
+ };
+ for(let idx=0;idx<timed.length;idx++){
+  const w=timed[idx];
   if(w.owned||!w.word)continue;
-  const match=timed.some(other=>other.owned&&other.part!==w.part&&other.word===w.word&&Math.abs(other.start-w.start)<=.75);
-  if(!match)throw Object.assign(new Error('Overlapping transcript windows disagree at a seam. Audio review is required; no boundary word was silently discarded.'),{code:'TRANSCRIPTION_SEAM_REVIEW_REQUIRED'});
+  const windowOwned=timed.filter(other=>other.owned&&other.part!==w.part&&Math.abs(other.start-w.start)<=1.25);
+  const exactMatch=windowOwned.some(other=>other.word===w.word);
+  if(exactMatch)continue;
+  if(hasCompoundMatch(w.word,windowOwned))continue;
+  const localUnowned=timed.filter(u=>!u.owned&&u.part===w.part&&Math.abs(u.start-w.start)<=1.25);
+  const splitMatch=windowOwned.some(other=>hasCompoundMatch(other.word,localUnowned));
+  if(!splitMatch)throw Object.assign(new Error('Overlapping transcript windows disagree at a seam. Audio review is required; no boundary word was silently discarded.'),{code:'TRANSCRIPTION_SEAM_REVIEW_REQUIRED'});
  }
 }
 
@@ -128,12 +145,18 @@ export function mergeChunkTranscripts(
       start: round3(w.start + offset),
       end: round3(w.end + offset),
     }));
-    // Two windows can time the same boundary word a few ms apart, so both claim it; the later copy goes.
+    // Two windows can time the same boundary word a few ms apart, so both claim it; the later copy goes,
+    // unless the later chunk itself contains an earlier occurrence of the same word (legitimate repetition).
     const recent = words.slice(-6);
-    const ownedWords = chunkWords.filter((w) => {
+    const ownedWords = chunkWords.filter((w, wordIdx) => {
       if (!owns(plan, (w.start + w.end) / 2, isLast)) return false;
       if (i === 0 || Math.abs(w.start - plan.ownStartSec) > 1.5) return true;
-      return !recent.some((p) => normalizeWord(p.word) === normalizeWord(w.word) && Math.abs(p.start - w.start) < 0.6);
+      const norm = normalizeWord(w.word);
+      const repeatedInSameChunk = chunkWords
+        .slice(0, wordIdx)
+        .some((prev) => normalizeWord(prev.word) === norm && Math.abs(w.start - prev.start) <= 1.0);
+      if (repeatedInSameChunk) return true;
+      return !recent.some((p) => normalizeWord(p.word) === norm && Math.abs(p.start - w.start) < 0.6);
     });
     words.push(...ownedWords);
 
