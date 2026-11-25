@@ -390,6 +390,7 @@ def analyze_video(video_path: str, sample_fps: float = 4.0, start_sec: float = 0
             hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
             hsv_hist = cv2.calcHist([hsv], [0, 1], None, [24, 24], [0, 180, 0, 256])
             cv2.normalize(hsv_hist, hsv_hist, alpha=0, beta=1, norm_type=cv2.NORM_MINMAX)
+        is_cut = False
         if prev_hist is not None:
             correl = float(cv2.compareHist(prev_hist, hist, cv2.HISTCMP_CORREL))
             is_cut = correl < 0.50
@@ -410,6 +411,9 @@ def analyze_video(video_path: str, sample_fps: float = 4.0, start_sec: float = 0
                 dedup = 0.5 if hsv_cuts_enabled else 1.0
                 if not scene_cuts or (time_sec - scene_cuts[-1]) >= dedup:
                     scene_cuts.append(time_sec)
+        if is_cut:
+            prev_gray = None
+            prev_face_boxes = []
         prev_hist = hist
         prev_hsv_hist = hsv_hist
 
