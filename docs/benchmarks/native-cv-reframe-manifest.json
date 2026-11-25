@@ -1,0 +1,146 @@
+{
+  "generatedAt": "2026-11-25T21:05:54.166Z",
+  "runtime": {
+    "arch": "arm64",
+    "pythonPath": "/Users/moizshaikh/vireo-p1h-work/server/python/.venv/bin/python",
+    "pythonVersion": "Python 3.14.0",
+    "cv2AndNumpy": "cv2=4.14.0, numpy=2.5.5",
+    "ffmpegVersion": "ffmpeg version 9.0.2 Copyright (c) 2000-2026 the FFmpeg developers",
+    "ffprobeVersion": "ffprobe version 9.0.2 Copyright (c) 2007-2026 the FFmpeg developers",
+    "runtimeProbe": {
+      "available": true,
+      "base": "available",
+      "face": {
+        "kind": "haar",
+        "status": "available"
+      },
+      "person": {
+        "kind": "nanodet",
+        "status": "not-configured"
+      },
+      "scope": "local-face-person-load-and-blank-inference-only"
+    }
+  },
+  "realVideoCorpus": [
+    {
+      "id": "showcase-v0",
+      "path": "public/demo/showcase/v0.mp4",
+      "license": "Repository local demo asset",
+      "width": 640,
+      "height": 338,
+      "fps": "25/1",
+      "codec": "h264",
+      "durationSec": 3,
+      "nbFrames": 75
+    },
+    {
+      "id": "showcase-v1",
+      "path": "public/demo/showcase/v1.mp4",
+      "license": "Repository local demo asset",
+      "width": 640,
+      "height": 360,
+      "fps": "60000/1001",
+      "codec": "h264",
+      "durationSec": 2.986,
+      "nbFrames": 179
+    },
+    {
+      "id": "showcase-v2",
+      "path": "public/demo/showcase/v2.mp4",
+      "license": "Repository local demo asset",
+      "width": 640,
+      "height": 338,
+      "fps": "25/1",
+      "codec": "h264",
+      "durationSec": 3,
+      "nbFrames": 75
+    },
+    {
+      "id": "showcase-v3",
+      "path": "public/demo/showcase/v3.mp4",
+      "license": "Repository local demo asset",
+      "width": 640,
+      "height": 338,
+      "fps": "25/1",
+      "codec": "h264",
+      "durationSec": 3,
+      "nbFrames": 75
+    },
+    {
+      "id": "showcase-v4",
+      "path": "public/demo/showcase/v4.mp4",
+      "license": "Repository local demo asset",
+      "width": 640,
+      "height": 360,
+      "fps": "30/1",
+      "codec": "h264",
+      "durationSec": 3,
+      "nbFrames": 90
+    },
+    {
+      "id": "showcase-v5",
+      "path": "public/demo/showcase/v5.mp4",
+      "license": "Repository local demo asset",
+      "width": 640,
+      "height": 338,
+      "fps": "25/1",
+      "codec": "h264",
+      "durationSec": 3,
+      "nbFrames": 75
+    },
+    {
+      "id": "showcase-v6",
+      "path": "public/demo/showcase/v6.mp4",
+      "license": "Repository local demo asset",
+      "width": 640,
+      "height": 360,
+      "fps": "25/1",
+      "codec": "h264",
+      "durationSec": 3,
+      "nbFrames": 75
+    },
+    {
+      "id": "showcase-v7",
+      "path": "public/demo/showcase/v7.mp4",
+      "license": "Repository local demo asset",
+      "width": 640,
+      "height": 360,
+      "fps": "30/1",
+      "codec": "h264",
+      "durationSec": 3,
+      "nbFrames": 90
+    },
+    {
+      "id": "showcase-v8",
+      "path": "public/demo/showcase/v8.mp4",
+      "license": "Repository local demo asset",
+      "width": 640,
+      "height": 338,
+      "fps": "25/1",
+      "codec": "h264",
+      "durationSec": 3,
+      "nbFrames": 75
+    },
+    {
+      "id": "showcase-v9",
+      "path": "public/demo/showcase/v9.mp4",
+      "license": "Repository local demo asset",
+      "width": 640,
+      "height": 338,
+      "fps": "25/1",
+      "codec": "h264",
+      "durationSec": 3,
+      "nbFrames": 75
+    }
+  ],
+  "measuredFixtures": [
+    "server/src/tests/fixtures/podcast-pair-normal-cv.json",
+    "server/src/tests/fixtures/interview-pair-to-closeup-cv.json",
+    "server/src/tests/fixtures/long-interview-fragmented-pair.json",
+    "server/src/tests/fixtures/two-person-tail-single-face-gap.json",
+    "server/src/tests/fixtures/photoreal-game-yunet-nanodet.json",
+    "server/src/tests/fixtures/basketball-body-only-normal-cv.json",
+    "server/src/tests/fixtures/walking-sands-detections.json",
+    "server/src/tests/fixtures/maganda-motion-detections.json"
+  ]
+}
