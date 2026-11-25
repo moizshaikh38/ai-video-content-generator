@@ -190,6 +190,8 @@ def _make_frame(hist, mouth_val, forehead_val, faces):
 
 class CutBoundaryStateTests(unittest.TestCase):
     def setUp(self):
+        self._orig_face_detector = os.environ.get('SMART_REFRAME_FACE_DETECTOR')
+        os.environ['SMART_REFRAME_FACE_DETECTOR'] = 'haar'
         os.environ['SMART_REFRAME_DUMP_MOUTH_COMPONENTS'] = '1'
         self._tmp = tempfile.NamedTemporaryFile(suffix='.mp4', delete=False)
         self._tmp.close()
@@ -200,6 +202,10 @@ class CutBoundaryStateTests(unittest.TestCase):
 
     def tearDown(self):
         smart_reframe.load_cascades = self._orig_load_cascades
+        if self._orig_face_detector is None:
+            os.environ.pop('SMART_REFRAME_FACE_DETECTOR', None)
+        else:
+            os.environ['SMART_REFRAME_FACE_DETECTOR'] = self._orig_face_detector
         os.environ.pop('SMART_REFRAME_DUMP_MOUTH_COMPONENTS', None)
         if os.path.exists(self._tmp.name):
             os.unlink(self._tmp.name)

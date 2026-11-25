@@ -9,7 +9,7 @@ from reframe_runtime_probe import probe
 class RuntimeProbeTests(unittest.TestCase):
     def clean(self, values=None):
         env = dict(os.environ)
-        for key in ['SMART_REFRAME_YUNET_MODEL', 'SMART_REFRAME_PERSON_MODEL', 'SMART_REFRAME_YUNET_THRESHOLD']:
+        for key in ['SMART_REFRAME_FACE_DETECTOR', 'SMART_REFRAME_YUNET_MODEL', 'SMART_REFRAME_PERSON_MODEL', 'SMART_REFRAME_YUNET_THRESHOLD']:
             env.pop(key, None)
         env.update(values or {})
         return patch.dict(os.environ, env, clear=True)
@@ -18,8 +18,22 @@ class RuntimeProbeTests(unittest.TestCase):
         with self.clean():
             result = probe()
         self.assertTrue(result['available'])
-        self.assertEqual(result['face'], {'kind': 'haar', 'status': 'available'})
+        self.assertEqual(result['face'], {'kind': 'yunet', 'status': 'available'})
         self.assertEqual(result['person']['status'], 'not-configured')
+
+    def test_explicit_haar_mode_available(self):
+        with self.clean({'SMART_REFRAME_FACE_DETECTOR': 'haar'}):
+            result = probe()
+        self.assertTrue(result['available'])
+        self.assertEqual(result['face'], {'kind': 'haar', 'status': 'available'})
+
+    def test_corrupt_yunet_checksum_fails(self):
+        with tempfile.NamedTemporaryFile() as f:
+            f.write(b'not-a-yunet-model'); f.flush()
+            with self.clean({'SMART_REFRAME_YUNET_MODEL': f.name}):
+                result = probe()
+        self.assertFalse(result['available'])
+        self.assertEqual(result['face'], {'kind': 'yunet', 'status': 'unavailable'})
 
     def test_explicit_missing_person_fails(self):
         with self.clean({'SMART_REFRAME_PERSON_MODEL': '/not-found/person.onnx'}):

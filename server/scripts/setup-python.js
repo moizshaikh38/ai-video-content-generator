@@ -3,6 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import https from 'https';
 import { fileURLToPath } from 'url';
+import { ensureYuNetModel } from './setup-yunet-model.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -74,7 +75,7 @@ async function downloadFile(url, destPath) {
   });
 }
 
-async function main() {
+async function ensurePythonDeps() {
   console.log('[Setup Python] Checking YouTube ingestion dependencies (yt-dlp)...');
   console.log('[Setup Python] YouTube extraction requires matching yt-dlp-ejs and a supported JS runtime. Node >=22 is explicitly enabled by ingestion. Latest yt-dlp requires Python >=3.11; version success alone is not source-ingestion proof.');
 
@@ -150,6 +151,16 @@ async function main() {
   }
 
   console.warn('[Setup Python] Warning: yt-dlp could not be automatically configured. Please ensure Python and yt-dlp are installed.');
+}
+
+async function main() {
+  await ensurePythonDeps();
+  try {
+    const res = await ensureYuNetModel();
+    console.log(`[Setup Python] YuNet face model ${res.status}: ${res.path}`);
+  } catch (err) {
+    console.warn(`[Setup Python] Warning: YuNet face model provisioning failed: ${err.message}`);
+  }
 }
 
 main().catch((err) => {

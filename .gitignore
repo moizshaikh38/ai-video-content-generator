@@ -70,6 +70,10 @@ yt-dlp
 yt-dlp.exe
 __pycache__/
 *.pyc
+# CV model binaries (provisioned via setup-yunet-model.js, never committed)
+*.onnx
+server/python/models/*.onnx
+server/python/models/*.onnx.tmp-*
 # Local artifacts
 artifacts/
 

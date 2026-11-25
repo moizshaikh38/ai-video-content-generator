@@ -87,10 +87,11 @@ test('YuNet flag with valid model runs analysis', async (t) => {
   assert.equal(res.status, 'ok');
 });
 
-test('Default path (env unset) still runs Haar analyzer with expected schema', async () => {
+test('Default path (env unset) runs YuNet analyzer with expected schema', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'yunet-guard-'));
   const clip = await makeClip(dir);
   const env = { ...process.env };
+  delete env.SMART_REFRAME_FACE_DETECTOR;
   delete env.SMART_REFRAME_YUNET_MODEL;
   delete env.SMART_REFRAME_YUNET_THRESHOLD;
   const payload = JSON.stringify({ videoPath: clip, sampleFps: 4 });
@@ -103,6 +104,8 @@ test('Default path (env unset) still runs Haar analyzer with expected schema', a
   assert.equal(r.code, 0, `expected exit 0, got ${r.code}; stderr=${r.stderr.slice(0, 300)}`);
   const res = JSON.parse(r.stdout.trim());
   assert.equal(res.status, 'ok');
+  assert.equal(res.measured_capabilities?.face_detector, 'opencv-yunet');
+  assert.deepEqual(res.face_resolution_passes, [[320, 240]]);
   assert.ok(Array.isArray(res.samples));
   assert.ok(Array.isArray(res.scene_cuts));
 });

@@ -10,10 +10,10 @@ test('runtime probe is single flight, reports optional unset, invalidates model 
  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'runtime-probe-test-'));
  const saved={...process.env};
  try{
-  delete process.env.SMART_REFRAME_PERSON_MODEL;delete process.env.SMART_REFRAME_YUNET_MODEL;
+  delete process.env.SMART_REFRAME_PERSON_MODEL;delete process.env.SMART_REFRAME_YUNET_MODEL;delete process.env.SMART_REFRAME_FACE_DETECTOR;
   const [a,b]=await Promise.all([S.checkReframeRuntime(true),S.checkReframeRuntime(true)]);
   assert.strictEqual(a,b,'concurrent force checks share one probe');
-  assert.equal(a.available,true);assert.equal(a.person?.status,'not-configured');assert.equal(a.face?.kind,'haar');
+  assert.equal(a.available,true);assert.equal(a.person?.status,'not-configured');assert.equal(a.face?.kind,'yunet');
   assert.strictEqual(await S.checkReframeRuntime(),a,'unchanged config returns cached result');
   const model=path.join(dir,'person.onnx');process.env.SMART_REFRAME_PERSON_MODEL=model;
   const missing=await S.checkReframeRuntime();assert.equal(missing.available,false);assert.equal(missing.person?.status,'unavailable');assert.notStrictEqual(missing,a);

@@ -2950,9 +2950,13 @@ export class SmartReframeService {
    * Advisory only on /ready, independent of database readiness.
    */
   public static async checkReframeRuntime(force = false): Promise<ReframeRuntimeCapability> {
-    const identity=JSON.stringify([this.getPythonPath(),process.env.SMART_REFRAME_YUNET_THRESHOLD||'0.6',
+    const defaultYuNetModel = path.resolve(path.dirname(
+      ['server/python/reframe_runtime_probe.py','python/reframe_runtime_probe.py','../server/python/reframe_runtime_probe.py']
+        .map(p=>path.resolve(process.cwd(),p)).find(p=>fs.existsSync(p)) || 'server/python/reframe_runtime_probe.py'
+    ), 'models/face_detection_yunet_2023mar.onnx');
+    const identity=JSON.stringify([this.getPythonPath(),process.env.SMART_REFRAME_FACE_DETECTOR||'yunet',process.env.SMART_REFRAME_YUNET_THRESHOLD||'0.6',
       ...['SMART_REFRAME_YUNET_MODEL','SMART_REFRAME_PERSON_MODEL'].map(key=>{
-        const value=process.env[key]||'';if(!value)return [key,''];
+        const value=process.env[key]||(key==='SMART_REFRAME_YUNET_MODEL'?defaultYuNetModel:'');if(!value)return [key,''];
         try{const st=fs.statSync(value);return [key,value,st.size,st.mtimeMs,st.ctimeMs,st.ino];}catch{return [key,value,'missing'];}
       })]);
     if(this.reframeRuntimeCheck&&this.reframeRuntimePending&&this.reframeRuntimeIdentity!==identity){

@@ -8,7 +8,7 @@ import os
 
 
 def probe():
-    result = {'available': False, 'base': 'unavailable', 'face': {'kind': 'haar', 'status': 'unavailable'},
+    result = {'available': False, 'base': 'unavailable', 'face': {'kind': 'yunet', 'status': 'unavailable'},
               'person': {'kind': 'nanodet', 'status': 'not-configured'},
               'scope': 'local-face-person-load-and-blank-inference-only'}
     try:
@@ -17,15 +17,25 @@ def probe():
         cv2.setNumThreads(1)
         result['base'] = 'available'
         frame = np.zeros((320, 320, 3), dtype=np.uint8)
-        from smart_reframe import load_cascades
-        # The analyzer loads Haar even when YuNet is configured.
-        frontal, profile = load_cascades()
-        frontal.detectMultiScale(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY))
-        model = os.environ.get('SMART_REFRAME_YUNET_MODEL', '')
-        if model:
-            result['face']['kind'] = 'yunet'
-            detector = cv2.FaceDetectorYN_create(model, '', (320, 320),
-                float(os.environ.get('SMART_REFRAME_YUNET_THRESHOLD', '0.6')), .3, 5000)
+        from yunet_model import (
+            load_yunet_detector,
+            resolve_face_detector_mode,
+            resolve_yunet_model_path,
+        )
+        mode = resolve_face_detector_mode()
+        result['face']['kind'] = mode
+        if mode == 'haar':
+            from smart_reframe import load_cascades
+            frontal, _profile = load_cascades()
+            frontal.detectMultiScale(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY))
+        else:
+            model = resolve_yunet_model_path()
+            detector = load_yunet_detector(
+                cv2,
+                model,
+                (320, 320),
+                os.environ.get('SMART_REFRAME_YUNET_THRESHOLD', '0.6'),
+            )
             detector.detect(frame)
         result['face']['status'] = 'available'
     except Exception:

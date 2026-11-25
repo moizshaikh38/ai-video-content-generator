@@ -10,6 +10,7 @@
     "postinstall": "node scripts/setup-python.js",
     "dev": "tsx watch src/index.ts",
     "setup:python": "node scripts/setup-python.js",
+    "setup:models": "node scripts/setup-yunet-model.js",
     "build": "node scripts/setup-python.js && tsc",
     "start": "node dist/index.js",
     "test": "tsx --test --test-concurrency=1 \"src/__tests__/**/*.test.ts\" \"src/tests/**/*.test.ts\"",

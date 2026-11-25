@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Vireo Smart Reframe — Face Detection & Tracking Analyzer
-Uses OpenCV Haar Cascade for local face detection.
+Uses OpenCV YuNet DNN face detector by default (official OpenCV Zoo ONNX model).
 No paid APIs. No biometric identification. No model downloads at runtime.
 
 Input: JSON on stdin with { "videoPath": "...", "sampleFps": 4 }
@@ -17,6 +17,11 @@ import subprocess
 import re
 import cv2
 import numpy as np
+
+_MODULE_DIR = os.path.dirname(os.path.abspath(__file__)) if '__file__' in globals() else os.path.join(os.getcwd(), 'python')
+if os.path.isdir(_MODULE_DIR) and _MODULE_DIR not in sys.path:
+    sys.path.insert(0, _MODULE_DIR)
+
 from detector_geometry import visible_detector_rect
 from sample_clock import sample_relative_time
 
@@ -284,26 +289,39 @@ def analyze_video(video_path: str, sample_fps: float = 4.0, start_sec: float = 0
         cap=cv2.VideoCapture(video_path)
         if not cap.isOpened():raise RuntimeError('Cannot reopen source after text pass')
 
-    frontal_cascade, profile_cascade = load_cascades()
+    _script_dir = os.path.dirname(os.path.abspath(__file__)) if '__file__' in globals() else os.path.join(os.getcwd(), 'python')
+    if _script_dir not in sys.path:
+        sys.path.insert(0, _script_dir)
+    from yunet_model import (
+        load_yunet_detector,
+        resolve_face_detector_mode,
+        resolve_yunet_model_path,
+    )
 
-    # Optional YuNet DNN detector (env-gated): real detection scores, no new service.
+    try:
+        face_detector_mode = resolve_face_detector_mode()
+    except ValueError as exc:
+        print("ERROR: %s" % exc, file=sys.stderr)
+        sys.exit(2)
+
+    frontal_cascade, profile_cascade = None, None
     yunet_detector = None
-    yunet_model = os.environ.get('SMART_REFRAME_YUNET_MODEL', '')
-    if yunet_model:
-        # Explicit opt-in: never silently fall back to Haar (that would quietly
-        # reintroduce Haar's no-face false positives). Fail loudly instead.
-        if not hasattr(cv2, 'FaceDetectorYN_create'):
-            print("ERROR: SMART_REFRAME_YUNET_MODEL set but this OpenCV build lacks "
-                  "cv2.FaceDetectorYN_create (requires opencv-python >= 4.5.4).", file=sys.stderr)
-            sys.exit(2)
-        if not os.path.isfile(yunet_model):
-            print("ERROR: SMART_REFRAME_YUNET_MODEL set but model file not found: %s" % yunet_model, file=sys.stderr)
-            sys.exit(2)
+    if face_detector_mode == 'haar':
+        frontal_cascade, profile_cascade = load_cascades()
+    else:
+        yunet_model = resolve_yunet_model_path()
+        # Never silently fall back to Haar (that would quietly reintroduce
+        # Haar's no-face false positives). Fail loudly instead.
         try:
-            yunet_detector = cv2.FaceDetectorYN_create(
-                yunet_model, '', (source_width, source_height),
-                float(os.environ.get('SMART_REFRAME_YUNET_THRESHOLD', '0.6')), 0.3, 5000
+            yunet_detector = load_yunet_detector(
+                cv2,
+                yunet_model,
+                (source_width, source_height),
+                os.environ.get('SMART_REFRAME_YUNET_THRESHOLD', '0.6'),
             )
+        except FileNotFoundError as exc:
+            print("ERROR: YuNet model file not found: %s (%s)" % (yunet_model, exc), file=sys.stderr)
+            sys.exit(2)
         except Exception as exc:
             print("ERROR: failed to load YuNet model %s: %s" % (yunet_model, exc), file=sys.stderr)
             sys.exit(2)
