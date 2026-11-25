@@ -16,8 +16,8 @@ test('tiny static distant face rejected, supported small facecam retained as sug
  assert.ok(S.findStaticFacecamTrack(samples([face('cam',.88,.055,.10)])));
 });
 
-test('content-aware gate off retains default selection for existing cached behavior',()=>{
+test('crowd safety guard rejects crowd split even when SMART_REFRAME_CONTENT_AWARE is unset',()=>{
  delete process.env.SMART_REFRAME_CONTENT_AWARE;
- const crowd=samples(Array.from({length:5},(_,i)=>face('c'+i,.1+i*.2)));assert.equal(S.determineOptimalLayoutMode(crowd).layoutMode,'split');
+ const crowd=samples(Array.from({length:5},(_,i)=>face('c'+i,.1+i*.2)));assert.equal(S.determineOptimalLayoutMode(crowd).layoutMode,'blur');
  process.env.SMART_REFRAME_CONTENT_AWARE='1';
 });

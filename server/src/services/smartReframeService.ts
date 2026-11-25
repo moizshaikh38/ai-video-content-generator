@@ -2605,9 +2605,106 @@ export class SmartReframeService {
       samples.filter(s=>(s.faces||[]).filter(f=>Number.isFinite(f.width*f.height)&&f.width>0&&f.height>0).length>=4).length / samples.length >= .5;
   }
 
+  /**
+   * Shared split-layout eligibility gate (used by determineOptimalLayoutMode and
+   * layoutPickerService). Requires geometric crowd safety, strictly 2 concurrent
+   * faces (>= 0.1% frame area), spatial separation, comparable face sizes (>= 0.25
+   * area ratio), and sustained simultaneous presence (>= 35% of samples, >= 2
+   * frames) of the same persistent track_id pair across cut boundaries.
+   */
+  public static evaluateSplitEligibility(
+    samples: ReframeSample[],
+    sceneCuts: number[] = []
+  ): { eligible: boolean; speaker1X?: number; speaker2X?: number; pairRatio: number } {
+    if (!Array.isArray(samples) || samples.length === 0 || this.isCrowdScene(samples)) {
+      return { eligible: false, pairRatio: 0 };
+    }
+
+    const needsAssociation =
+      sceneCuts.length > 0 ||
+      samples.some((s) => (s.faces || []).some((f) => !f.track_id));
+
+    const workingSamples: ReframeSample[] = needsAssociation
+      ? samples.map((s) => ({
+          time: s.time,
+          faces: (s.faces || []).map((f) => ({ ...f })),
+        }))
+      : samples;
+
+    if (needsAssociation) {
+      this.associateTracks(workingSamples, 0.35, sceneCuts);
+    }
+
+    const pairCounts = new Map<string, { leftXs: number[]; rightXs: number[] }>();
+
+    for (const sample of workingSamples) {
+      const validFaces = (sample.faces || []).filter(
+        (f) => Number.isFinite(f.width * f.height) && f.width * f.height >= 0.001
+      );
+      if (validFaces.length !== 2) continue;
+
+      const sorted = [...validFaces].sort((a, b) => a.center_x - b.center_x);
+      const leftFace = sorted[0];
+      const rightFace = sorted[1];
+
+      if (
+        leftFace.center_x > 0.45 ||
+        rightFace.center_x < 0.55 ||
+        rightFace.center_x - leftFace.center_x < 0.30
+      ) {
+        continue;
+      }
+
+      const areaL = leftFace.width * leftFace.height;
+      const areaR = rightFace.width * rightFace.height;
+      const maxArea = Math.max(areaL, areaR);
+      if (maxArea <= 0 || Math.min(areaL, areaR) / maxArea < 0.25) {
+        continue;
+      }
+
+      const idL = leftFace.track_id;
+      const idR = rightFace.track_id;
+      if (!idL || !idR || idL === idR) continue;
+
+      const pairKey = idL < idR ? `${idL}::${idR}` : `${idR}::${idL}`;
+      let entry = pairCounts.get(pairKey);
+      if (!entry) {
+        entry = { leftXs: [], rightXs: [] };
+        pairCounts.set(pairKey, entry);
+      }
+      entry.leftXs.push(leftFace.center_x);
+      entry.rightXs.push(rightFace.center_x);
+    }
+
+    let bestPair: { leftXs: number[]; rightXs: number[] } | null = null;
+    for (const entry of pairCounts.values()) {
+      if (!bestPair || entry.leftXs.length > bestPair.leftXs.length) {
+        bestPair = entry;
+      }
+    }
+
+    if (!bestPair) {
+      return { eligible: false, pairRatio: 0 };
+    }
+
+    const pairRatio = bestPair.leftXs.length / workingSamples.length;
+    if (bestPair.leftXs.length < 2 || pairRatio < 0.35) {
+      return { eligible: false, pairRatio };
+    }
+
+    const avgLeft = bestPair.leftXs.reduce((a, b) => a + b, 0) / bestPair.leftXs.length;
+    const avgRight = bestPair.rightXs.reduce((a, b) => a + b, 0) / bestPair.rightXs.length;
+    return {
+      eligible: true,
+      speaker1X: Math.round(avgLeft * 100) / 100,
+      speaker2X: Math.round(avgRight * 100) / 100,
+      pairRatio,
+    };
+  }
+
   public static determineOptimalLayoutMode(
     samples: ReframeSample[],
-    options: { isScreencastHint?: boolean; preferredMode?: ReframeLayoutMode; fallbackMode?: ReframeLayoutMode } = {}
+    options: { isScreencastHint?: boolean; preferredMode?: ReframeLayoutMode; fallbackMode?: ReframeLayoutMode; sceneCuts?: number[] } = {}
   ): { layoutMode: ReframeLayoutMode; speaker1X?: number; speaker2X?: number } {
     if (options.preferredMode) {
       return { layoutMode: options.preferredMode };
@@ -2622,28 +2719,13 @@ export class SmartReframeService {
       return { layoutMode: options.fallbackMode ?? 'blur' };
     }
 
-    if (process.env.SMART_REFRAME_CONTENT_AWARE === '1' && this.isCrowdScene(samples)) return { layoutMode: 'blur' };
+    if (this.isCrowdScene(samples)) return { layoutMode: 'blur' };
     let noFaceFrames = 0;
-    let twoSpeakerFrames = 0;
-    const leftFaceXs: number[] = [];
-    const rightFaceXs: number[] = [];
 
     for (const sample of samples) {
       const faces = sample.faces || [];
       if (faces.length === 0) {
         noFaceFrames++;
-      } else if (faces.length >= 2) {
-        // Discard sub-0.1%-frame detections before inferring a conversation.
-        const sorted = (process.env.SMART_REFRAME_CONTENT_AWARE === '1' ? faces.filter(f=>f.width*f.height>=.001) : faces).sort((a, b) => a.center_x - b.center_x);
-        if (process.env.SMART_REFRAME_CONTENT_AWARE === '1' && sorted.length !== 2) continue;
-        const leftFace = sorted[0];
-        const rightFace = sorted[sorted.length - 1];
-
-        if (leftFace.center_x <= 0.45 && rightFace.center_x >= 0.55 && (rightFace.center_x - leftFace.center_x) >= 0.30) {
-          twoSpeakerFrames++;
-          leftFaceXs.push(leftFace.center_x);
-          rightFaceXs.push(rightFace.center_x);
-        }
       }
     }
 
@@ -2651,13 +2733,12 @@ export class SmartReframeService {
       return { layoutMode: 'blur' };
     }
 
-    if (twoSpeakerFrames / samples.length >= 0.20 && leftFaceXs.length >= 2) {
-      const avgLeft = leftFaceXs.reduce((a, b) => a + b, 0) / leftFaceXs.length;
-      const avgRight = rightFaceXs.reduce((a, b) => a + b, 0) / rightFaceXs.length;
+    const splitEval = this.evaluateSplitEligibility(samples, options.sceneCuts);
+    if (splitEval.eligible) {
       return {
         layoutMode: 'split',
-        speaker1X: Math.round(avgLeft * 100) / 100,
-        speaker2X: Math.round(avgRight * 100) / 100,
+        speaker1X: splitEval.speaker1X,
+        speaker2X: splitEval.speaker2X,
       };
     }
 
@@ -2766,17 +2847,19 @@ export class SmartReframeService {
     genrePreferredLayoutMode?: ReframeLayoutMode;
     samples: ReframeSample[];
     facecamSuggestionPresent: boolean;
+    sceneCuts?: number[];
   }): { layoutMode: ReframeLayoutMode; speaker1X?: number; speaker2X?: number } {
-    const { cropLayoutMode, cropLayoutSource, genrePreferredLayoutMode, samples, facecamSuggestionPresent } = args;
+    const { cropLayoutMode, cropLayoutSource, genrePreferredLayoutMode, samples, facecamSuggestionPresent, sceneCuts } = args;
     const cropAuthoritative = !!cropLayoutMode && cropLayoutSource !== 'genre_recommendation' && cropLayoutSource !== 'auto';
     if (cropAuthoritative) {
       return this.determineOptimalLayoutMode(samples, {
         preferredMode: cropLayoutMode,
         fallbackMode: genrePreferredLayoutMode,
+        sceneCuts,
       });
     }
     const genreHint = cropLayoutMode ?? genrePreferredLayoutMode;
-    const measured = this.determineOptimalLayoutMode(samples, { fallbackMode: genreHint });
+    const measured = this.determineOptimalLayoutMode(samples, { fallbackMode: genreHint, sceneCuts });
     // A static facecam track is the screen-with-facecam signal; when it is
     // present the genre hint engages for any measured single-subject outcome.
     // 'track' covers the large-facecam case; 'blur' covers the SMALL static
@@ -3274,6 +3357,7 @@ export class SmartReframeService {
         genrePreferredLayoutMode: genreReframe.preferredLayoutMode,
         samples: cvResult.samples,
         facecamSuggestionPresent: !!facecamSuggestion,
+        sceneCuts: clipSceneCuts,
       });
       const contentDecision = process.env.SMART_REFRAME_CONTENT_AWARE === '1'
         ? this.computeContentFramingDecision({genre:sourceGenre,samples:cvResult.samples,
