@@ -2811,12 +2811,11 @@ export class SmartReframeService {
 
   /**
    * Minimum face area (fraction of frame) that qualifies a detection as a
-   * crop-anchorable subject. 0.02 = 2% of frame. PROVISIONAL heuristic
-   * (15 Nov 2026): chosen from the NASA Moon Base window (75th percentile
-   * sample-max area 2.05% for wide documentary shots), not from a measured
-   * talking-head distribution; revisit with broader evidence.
+   * crop-anchorable subject. 0.01 = 1% of frame (updated from 0.02 in P2-G1
+   * based on P2-G audit: recovers wide-indoor A3 and mixed-shot F4 without
+   * regressing corner-facecam C3 [0.00547] or letterboxed crowd D4 [0.0017]).
    */
-  private static readonly TRACK_ANCHOR_MIN_FACE_AREA = 0.02;
+  private static readonly TRACK_ANCHOR_MIN_FACE_AREA = 0.01;
   /**
    * Minimum fraction of samples that must contain an anchorable subject
    * before 'track' commits the whole clip to a tight crop.
