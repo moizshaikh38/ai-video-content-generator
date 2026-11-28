@@ -62,3 +62,25 @@ test('P2-H2: explicit preview modes and Center fallback remain preserved', () =>
     assert.ok(html.includes(c.expectedChip), `mode=${String(c.mode)} should render chip "${c.expectedChip}"`);
   }
 });
+
+test('P2-H3: watch_party and streaming map to blur and render Blur bg preview (not Face tracking)', () => {
+  for (const genre of ['watch_party', 'streaming'] as const) {
+    const derived = getGenreLayoutMode(genre);
+    assert.equal(derived, 'blur', `${genre} must map to blur`);
+
+    const html = renderToStaticMarkup(
+      React.createElement(LivePreviewPanel, {
+        aspectRatio: '9:16',
+        genre,
+        genreLabel: genre,
+        durationLabel: '20-60s',
+        goalLabel: 'Shareable',
+        layoutMode: derived,
+      })
+    );
+    assert.match(html, /BLURRED BACKGROUND EXAMPLE/i, `${genre} must render blurred background example`);
+    assert.ok(html.includes('Blur bg'), `${genre} spec chip must say Blur bg`);
+    assert.doesNotMatch(html, /FACE TRACKING EXAMPLE/i, `${genre} must not render face tracking example`);
+    assert.ok(!html.includes('Face tracking'), `${genre} spec chip must not say Face tracking`);
+  }
+});

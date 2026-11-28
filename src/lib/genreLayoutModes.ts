@@ -13,6 +13,8 @@ const GENRE_LAYOUT_MODES: Record<string, GenreLayoutMode> = {
   motivation: 'track',
   business_finance: 'track',
   gaming: 'screencast',
+  watch_party: 'blur',
+  streaming: 'blur',
   sports: 'blur',
   news_politics: 'track',
   comedy_entertainment: 'track',
