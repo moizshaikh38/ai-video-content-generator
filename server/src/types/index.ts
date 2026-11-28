@@ -1570,6 +1570,15 @@ export interface MultimodalTimelineSegment {
   ocr_status: string; // 'detected' | 'empty' | 'NOT_CONFIGURED'
 }
 
+export interface OcrExecution {
+  status: 'completed' | 'partial' | 'unavailable' | 'not-run';
+  method: 'local-tesseract';
+  scope: 'sampled-source';
+  attempted: number;
+  completed: number;
+  failed: number;
+}
+
 export interface MultimodalTimeline {
   signal_evidence?:import('../shared/multimodalSignalEvidence.js').MultimodalSignalEvidence;
   project_id: string;
@@ -1580,7 +1589,7 @@ export interface MultimodalTimeline {
   segments: MultimodalTimelineSegment[];
   keyframes: VideoKeyframe[];
   summary_metadata: {
-    ocr_execution?:import('../services/multimodal/ocrFeatureService.js').OcrExecution;
+    ocr_execution?: OcrExecution;
     total_scene_cuts: number;
     average_visual_activity: number;
     silence_ratio: number;

@@ -6,7 +6,8 @@ import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { logger } from '../../utils/logger.js';
-import { VideoKeyframe } from '../../types/index.js';
+import { VideoKeyframe, OcrExecution } from '../../types/index.js';
+export type { OcrExecution };
 
 const execFileAsync = promisify(execFile);
 
@@ -16,7 +17,6 @@ export interface KeyframeOcrResult {
   has_text: boolean;
 }
 
-export interface OcrExecution {status:'completed'|'partial'|'unavailable'|'not-run';method:'local-tesseract';scope:'sampled-source';attempted:number;completed:number;failed:number}
 export interface ProjectOcrSummary {
   execution:OcrExecution;
   ocr_status: 'detected' | 'empty' | 'NOT_CONFIGURED' | 'unavailable';

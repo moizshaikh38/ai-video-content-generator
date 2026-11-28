@@ -144,9 +144,8 @@ describe('Game-event service + clipping integration (wiring pins)', () => {
     assert.match(reframe, /word_energy_fused: wordTimings\.length > 0/);
   });
 
-  it('processing auto-triggers game analysis for gaming/sports when enabled', () => {
-    assert.match(processing, /config\.gameEventsAuto/);
-    assert.match(processing, /genre === 'gaming' \|\| genre === 'sports'/);
-    assert.match(processing, /GameEventService/);
+  it('processing keeps disabled legacy game-event hook disconnected', () => {
+    assert.doesNotMatch(processing, /config\.gameEventsAuto/);
+    assert.doesNotMatch(processing, /GameEventService/);
   });
 });
