@@ -10,6 +10,7 @@ export const ClipEditorPage: React.FC = () => {
 
   const {
     loading,
+    drainSlow,
     error,
     clip,
     project,
@@ -20,7 +21,9 @@ export const ClipEditorPage: React.FC = () => {
     canUndo,
     canRedo,
     saveStatus,
+    persistedReframeSourceKey,
     saveError,
+    saveConflict,
     saveNow,
     undo,
     redo,
@@ -50,7 +53,7 @@ export const ClipEditorPage: React.FC = () => {
           </div>
           <div className="text-center">
             <h2 className="text-sm font-semibold text-white">Loading VireoClip Studio</h2>
-            <p className="text-xs text-neutral-500 mt-1 font-mono">Synchronizing timeline document...</p>
+            <p className="text-xs text-neutral-500 mt-1 font-mono">{drainSlow ? 'Still saving your last changes. This can take a moment.' : 'Synchronizing timeline document...'}</p>
           </div>
         </div>
       </div>
@@ -111,7 +114,9 @@ export const ClipEditorPage: React.FC = () => {
       canUndo={canUndo}
       canRedo={canRedo}
       saveStatus={saveStatus}
+      persistedReframeSourceKey={persistedReframeSourceKey}
       saveError={saveError}
+      saveConflict={saveConflict}
       onSaveNow={saveNow}
       onUndo={undo}
       onRedo={redo}

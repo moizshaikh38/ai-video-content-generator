@@ -73,7 +73,8 @@ function useSampleCues(id: RenderableCaptionPresetId) {
     const { cues } = regroupCuesForPreset([{ id: 'sample', start: 0, end: words[words.length - 1].end, text: '', words }], style);
     const duration = words[words.length - 1].end + SAMPLE_LOOP_PAUSE;
     const longestLine = Math.max(...cues.flatMap((c) => c.text.split('\\N').map((l) => l.length)));
-    return { style, cues, duration, longestLine };
+    const lineCount = Math.max(1,...cues.map(c=>c.text.split('\\N').length));
+    return { style, cues, duration, longestLine:style.rollingRows?8:longestLine, lineCount:style.rollingRows?2:lineCount };
   }, [id]);
 }
 
@@ -92,7 +93,7 @@ const PresetCardPreview: React.FC<PresetCardPreviewProps> = React.memo(({
   reducedMotion,
   width,
 }) => {
-  const { style, cues, duration, longestLine } = useSampleCues(id);
+  const { style, cues, duration, longestLine, lineCount } = useSampleCues(id);
   const [clock, setClock] = useState(STATIC_PREVIEW_CLOCK);
 
   // Animate strictly on hover or selection, respecting prefers-reduced-motion
@@ -129,7 +130,8 @@ const PresetCardPreview: React.FC<PresetCardPreviewProps> = React.memo(({
   // Enlarge for legibility, but never so far that a line would exceed the card (no re-wrapping).
   const base = effectiveWidth / style.playResX;
   const approxLinePx = longestLine * style.fontSize * FONT_EM_PER_ASS_SIZE[style.fontFamily] * 0.66 * base;
-  const zoom = Math.min(CARD_ZOOM, (effectiveWidth - 20) / Math.max(1, approxLinePx));
+  const approxHeight = style.chips ? (style.fontSize*lineCount+style.chips.paddingY*2+20)*base : style.backdropBand ? (style.fontSize*lineCount+style.backdropBand.paddingY*2)*base : style.fontSize * (lineCount-1 + FONT_EM_PER_ASS_SIZE[style.fontFamily]*.85) * base;
+  const zoom = Math.min(CARD_ZOOM, (effectiveWidth - 20) / Math.max(1, approxLinePx), 68 / Math.max(1,approxHeight));
 
   return <CaptionPresetRenderer style={cardStyle} frame={frame} scale={base * zoom} noWrap />;
 });
@@ -184,7 +186,7 @@ export const CaptionPresetGallery: React.FC<CaptionPresetGalleryProps> = ({
               type="button"
               role="radio"
               aria-checked={isSelected}
-              aria-label={preset ? `${preset.label}: ${preset.description}` : 'No Caption: render without captions'}
+              aria-label={preset ? `${preset.label}: ${preset.description}` : 'No captions: render without captions'}
               tabIndex={index === focusIndex ? 0 : -1}
               onClick={() => { if (!isLocked) onSelect(id); }}
               disabled={isLocked}
@@ -222,6 +224,11 @@ export const CaptionPresetGallery: React.FC<CaptionPresetGalleryProps> = ({
                   <span className="flex items-center gap-1 text-[9px] uppercase tracking-wide text-amber-300/90 shrink-0">
                     <Lock className="w-3 h-3" aria-hidden="true" />
                     Upgrade
+                  </span>
+                )}
+                {!isLocked && preset?.qualification === 'candidate' && (
+                  <span className="text-[9px] text-amber-300/90 shrink-0" title="Independent candidate. Reference animation and export parity are not yet fully verified.">
+                    In testing
                   </span>
                 )}
                 {!isLocked && isSelected && (

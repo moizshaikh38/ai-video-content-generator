@@ -1,11 +1,21 @@
+import {manualCaptionTextEdit} from '../shared/manualCaptionTextEdit.js';
+import {subtitleWordsMatchCue,subtitleRenderCues} from '../shared/subtitleWordClockReview.js';
+import {joinTimedCaptionCompounds} from '../shared/captionCompoundWords.js';
+import {assertSpeechWordCoverage} from '../shared/speechWordCoverage.js';
+import { reliableOrderedClocks } from '../shared/orderedTranscriptTiming.js';
+import {newCaptionDefaults} from '../shared/newCaptionDefaults.js';
+import { clampCaptionFontSize } from '../shared/captionPresets.js';
+import {assertSelectionSourceCurrent} from './selectionSourceGuardService.js';
+import {assertTranscriptUsable} from './transcription/transcriptQuality.js';
+import { applySceneCaptionPlacement,finalizeAutomaticFitCaptionGrowth,quickCaptionProject } from '../shared/sceneCaptionPlacement.js';
 import { isMongoConfigured } from '../db/mongoClient.js';
 import { dataRepository, ownerContext } from '../db/repositories/dataRepository.js';
 import { mergeExtendedCues, maxCueEnd, editorProjectCoveredEnd, hasAuthoritativeCaptionCues } from './captionExtendMerge.js';
-import { applySpeakerSplitToCues } from '../shared/speakerCaptionSplit.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { logger } from '../utils/logger.js';
 import {
+  AppError,
   ClipRecord,
   CaptionStyle,
   CaptionPosition,
@@ -23,6 +33,7 @@ import {
   buildPresetAssScript,
   enforceZeroOverlap as sharedEnforceZeroOverlap,
   formatSegmentCueText,
+  regroupCuesForPreset,
   groupWordsIntoCues,
   resolveCaptionPreset,
   resolveRenderPresetId,
@@ -42,6 +53,10 @@ export interface GenerateCaptionsOptions {
    * an explicit vertical position or a non-bottom caption position.
    */
   bandAnchorPositionY?: number;
+  sourceWidth?: number;
+  sourceHeight?: number;
+  sceneLayoutFallback?: string;
+  automaticSceneWindows?: import('../shared/sceneCaptionPlacement.js').CaptionLayoutWindow[];
   /**
    * Optional two-speaker split context from the render pipeline (split layout
    * only): reframe keyframes (clip-relative) + the two speaker source-x zones.
@@ -53,6 +68,8 @@ export interface GenerateCaptionsOptions {
     speaker1X: number;
     speaker2X: number;
   };
+  /** Render-bound immutable saved document, including explicit known absence. */
+  editorProjectSnapshot?:any|null;
 }
 
 export interface CaptionGenerationResult {
@@ -269,18 +286,14 @@ export class CaptionService {
 
   /**
    * Default caption presentation for clips with no explicit caption style.
-   * The karaoke preset (large uppercase, word-by-word highlight, no backdrop
-   * box) is the house default; any explicit clip caption_style is preserved.
+   * The house comic preset is used only without an explicit saved style/config.
    */
   public static resolveDefaultCaptionStyle(clip: Pick<ClipRecord, 'caption_style' | 'caption_config'>): { captionStyle: ClipRecord['caption_style']; captionConfig: CaptionConfig } {
     if (clip.caption_style) {
       return { captionStyle: clip.caption_style, captionConfig: { ...(clip.caption_config || {}) } };
     }
-    const captionConfig: CaptionConfig = { ...(clip.caption_config || {}) };
-    if ((captionConfig as any).presetId === undefined) {
-      (captionConfig as any).presetId = 'karaoke';
-    }
-    return { captionStyle: 'karaoke', captionConfig };
+    const defaults=newCaptionDefaults(clip.caption_style,clip.caption_config);
+    return{captionStyle:defaults.captionStyle as ClipRecord['caption_style'],captionConfig:defaults.captionConfig};
   }
 
   public static getPositionConfig(
@@ -449,12 +462,13 @@ export class CaptionService {
    * - If only segments exist: uses segment-level captions without fabricating fake word timestamps.
    */
   public static extractClipCues(
-    transcript: { segments?: any[]; words?: any[] },
+    transcript: { text?: unknown; transcript_text?: unknown; segments?: any[]; words?: any[] },
     clipStart: number,
     clipEnd: number,
     trimStartOffset = 0,
     trimEndOffset = 0,
-    captionConfig?: CaptionConfig
+    captionConfig?: CaptionConfig,
+    options: { joinTimedHyphenCompounds?: boolean } = {}
   ): { timingMode: CaptionTimingMode; cues: TimedCaptionCue[] } {
     const effectiveStart = Number((clipStart + trimStartOffset).toFixed(3));
     const effectiveEnd = Number((clipEnd - trimEndOffset).toFixed(3));
@@ -477,8 +491,10 @@ export class CaptionService {
         ? transcript.segments.flatMap((s) => (Array.isArray(s?.words) ? s.words : []))
         : [];
 
-    if (rawWords.length > 0) {
-      // WORD-LEVEL TIMING MODE
+    const wordClocksReliable = reliableOrderedClocks(rawWords);
+    if (rawWords.length > 0 && wordClocksReliable) {
+      assertSpeechWordCoverage({...transcript,words:rawWords});
+      // WORD-LEVEL TIMING MODE. Original provider text order is authoritative.
       const candidateTokens: TimedCaptionToken[] = [];
 
       for (const w of rawWords) {
@@ -507,8 +523,14 @@ export class CaptionService {
       }
 
       if (candidateTokens.length > 0) {
-        candidateTokens.sort((a, b) => a.start - b.start || a.end - b.end);
-        let cues = this.groupIntoCues(candidateTokens, maxWords, maxLines, maxCharsPerLine);
+        // Review-only and fresh extraction only. Saved editor cues never pass
+        // through this join. Keep existing cue-ID manual corrections authoritative.
+        const overrides=captionConfig?.caption_overrides;
+        const hasOverrides=Array.isArray(overrides)?overrides.length>0:!!overrides&&Object.keys(overrides).length>0;
+        const displayTokens=options.joinTimedHyphenCompounds&&!hasOverrides
+          ?joinTimedCaptionCompounds(candidateTokens,String(transcript.text??transcript.transcript_text??''))
+          :candidateTokens;
+        let cues = this.groupIntoCues(displayTokens, maxWords, maxLines, maxCharsPerLine);
 
         // Apply manual text overrides if any
         cues = this.applyOverrides(cues, captionConfig?.caption_overrides);
@@ -520,8 +542,18 @@ export class CaptionService {
       }
     }
 
+    // Reliable word clocks remain authoritative even when this slice contains
+    // no words. Falling through would caption an entire overlapping segment,
+    // including speech outside the selected interval.
+    if (rawWords.length > 0 && wordClocksReliable) {
+      return {timingMode:'word',cues:[]};
+    }
+
     // 2. SEGMENT-LEVEL FALLBACK MODE (Never manufacture fake word timestamps)
     const rawSegments = Array.isArray(transcript.segments) ? transcript.segments : [];
+    if (rawWords.length > 0 && !wordClocksReliable) {
+      throw Object.assign(new Error('Caption timing needs audio alignment: unreliable word clocks cannot be replaced by unverified segment clocks.'), { code: 'CAPTION_TIMING_REVIEW_REQUIRED' });
+    }
     const cues: TimedCaptionCue[] = [];
 
     for (const seg of rawSegments) {
@@ -574,8 +606,8 @@ export class CaptionService {
   /**
    * Applies manual text corrections without mutating canonical transcript.
    * Synchronizes cue.words and cue.tokens with the overridden text, preserving timestamps
-   * when word counts match, and proportionally redistributing timestamps weighted by character
-   * length when word counts change.
+   * when word counts match. Count changes use full-cue segment text without word clocks.
+   * No timestamps are manufactured.
    */
   public static applyOverrides(
     cues: any[],
@@ -611,56 +643,7 @@ export class CaptionService {
 
       if (matchKey) {
         const newText = overrideMap.get(matchKey)!;
-        const resultCue = {
-          ...cue,
-          text: newText,
-        };
-
-        if (Array.isArray(cue.words) && cue.words.length > 0) {
-          // Extract word tokens from overridden text (ignoring \N for tokenization)
-          const newWordTokens = newText
-            .split(/\\N|\s+/)
-            .map((w) => w.trim())
-            .filter(Boolean);
-
-          if (newWordTokens.length === cue.words.length) {
-            // Same word count: update text in place, preserving exact timestamps
-            const updatedWords = cue.words.map((w: any, wIdx: number) => ({
-              ...w,
-              word: newWordTokens[wIdx],
-              text: newWordTokens[wIdx],
-            }));
-            resultCue.words = updatedWords;
-            resultCue.tokens = updatedWords;
-          } else if (newWordTokens.length > 0) {
-            // Word count changed: proportionally redistribute cue [start, end] window weighted by character length
-            const totalChars = newWordTokens.reduce((sum, w) => sum + Math.max(1, w.length), 0);
-            const cueDuration = Math.max(0.05, cue.end - cue.start);
-            let currentStart = cue.start;
-
-            const redistributed = newWordTokens.map((wText, wIdx) => {
-              const isLast = wIdx === newWordTokens.length - 1;
-              const weight = Math.max(1, wText.length) / totalChars;
-              const dur = isLast
-                ? Math.max(0.02, cue.end - currentStart)
-                : Math.max(0.02, Number((cueDuration * weight).toFixed(3)));
-              const wEnd = isLast ? cue.end : Number(Math.min(cue.end, currentStart + dur).toFixed(3));
-              const token = {
-                word: wText,
-                text: wText,
-                start: Number(currentStart.toFixed(3)),
-                end: Number(wEnd.toFixed(3)),
-              };
-              currentStart = wEnd;
-              return token;
-            });
-
-            resultCue.words = redistributed;
-            resultCue.tokens = redistributed;
-          }
-        }
-
-        return resultCue;
+        return manualCaptionTextEdit(cue, newText);
       }
       return cue;
     });
@@ -686,10 +669,10 @@ export class CaptionService {
    * preview regroups them (regroupCuesForPreset).
    */
   public static extractCuesForClipSettings(
-    transcript: { segments?: any[]; words?: any[] },
+    transcript: { text?: unknown; transcript_text?: unknown; segments?: any[]; words?: any[] },
     clip: Pick<ClipRecord, 'start_seconds' | 'end_seconds' | 'trim_start_offset' | 'trim_end_offset' | 'caption_style' | 'caption_config' | 'aspect_ratio'> & { caption_overrides?: any },
     aspectRatio: ClipAspectRatio = (clip.aspect_ratio as ClipAspectRatio) || '9:16',
-    options: { preserveCase?: boolean } = {}
+    options: { preserveCase?: boolean; joinTimedHyphenCompounds?: boolean } = {}
   ): { timingMode: CaptionTimingMode; cues: TimedCaptionCue[]; preset: ResolvedCaptionStyle | null } {
     const baseConfig: CaptionConfig = {
       ...(clip.caption_config || {}),
@@ -713,7 +696,8 @@ export class CaptionService {
       clip.end_seconds,
       Number(clip.trim_start_offset || 0),
       Number(clip.trim_end_offset || 0),
-      effectiveConfig
+      effectiveConfig,
+      {joinTimedHyphenCompounds:options.joinTimedHyphenCompounds??process.env.VIREO_CAPTION_COMPOUND_REVIEW==='1'}
     );
 
     if (preset && timingMode === 'segment' && !options.preserveCase) {
@@ -953,9 +937,11 @@ export class CaptionService {
 
     // 1. Typography & Font validation
     const rawFont = customConfig.fontFamily;
-    const fontName = this.validateFontFamily(rawFont);
+    const validatedFont = this.validateFontFamily(rawFont);
+    // Match the existing preset emitter's committed Figtree face alias.
+    const fontName = validatedFont === 'Figtree' ? 'Figtree SemiBold' : validatedFont;
 
-    // Safe font size clamping (32 to 110)
+    // Bounds are exact bundled-family metrics, unknown families retain historical caps.
     let defaultFontSize = 64;
     switch (style) {
       case 'bold':
@@ -980,7 +966,7 @@ export class CaptionService {
     }
 
     const rawSize = customConfig.fontSize || defaultFontSize;
-    const fontSize = Math.min(110, Math.max(32, Math.round(rawSize)));
+    const fontSize = clampCaptionFontSize(Number(rawSize), rawFont, defaultFontSize);
 
     // Font weight (400 - 900)
     const fontWeight = customConfig.fontWeight ?? (style === 'bold' || style === 'highlight' || style === 'karaoke' ? 800 : 700);
@@ -1021,7 +1007,10 @@ export class CaptionService {
       borderStyle = 3; // 3 = Opaque/Translucent Bounding Box
       const bgOpacity = Math.min(1, Math.max(0, customConfig.backgroundOpacity ?? 0.55));
       const bgAlpha = Math.round((1 - bgOpacity) * 255);
+      // libass BorderStyle 3 fills the line box with OutlineColour.
+      // Preserve the existing shadow channel while fixing the box paint.
       backColour = this.hexToAssColor(customConfig.backgroundColor || '#000000', '#000000', bgAlpha);
+      outlineColour = backColour;
     } else {
       const shadowOpacity = Math.min(1, Math.max(0, customConfig.shadowOpacity ?? 0.45));
       const shadowAlpha = Math.round((1 - shadowOpacity) * 255);
@@ -1072,18 +1061,20 @@ export class CaptionService {
       let dialogueText = '';
 
       let cuePosTag = '';
-      if (cue.position_x !== undefined || cue.position_y !== undefined) {
-        const effX = Math.max(0.08, Math.min(0.92, cue.position_x ?? 0.5));
+      const hasPositionX = typeof cue.position_x === 'number' && Number.isFinite(cue.position_x);
+      const hasPositionY = typeof cue.position_y === 'number' && Number.isFinite(cue.position_y);
+      if (hasPositionX || hasPositionY) {
+        const effX = Math.max(0.08, Math.min(0.92, hasPositionX ? cue.position_x! : 0.5));
         const defaultY =
           posConfig.alignment === 8
             ? posConfig.marginV / playRes.y
             : posConfig.alignment === 5
             ? 0.5
             : 1 - marginV / playRes.y;
-        const effY = Math.max(0.08, Math.min(0.92, cue.position_y ?? defaultY));
+        const effY = Math.max(0.08, Math.min(0.92, hasPositionY ? cue.position_y! : defaultY));
         const px = Math.round(effX * playRes.x);
         const py = Math.round(effY * playRes.y);
-        cuePosTag = `{\\pos(${px},${py})}`;
+        cuePosTag = `{${cue.position_anchor === 'center' ? '\\an5' : cue.position_anchor === 'bottom' ? '\\an2' : ''}\\pos(${px},${py})}`;
       }
 
       if (isKinetic && timingMode === 'word' && Array.isArray(cue.words) && cue.words.length > 0) {
@@ -1117,12 +1108,37 @@ export class CaptionService {
       if (style === 'karaoke' && timingMode === 'word' && Array.isArray(cue.words) && cue.words.length > 0) {
         // True Karaoke: use real word durations with ASS {\k<duration_cs>}
         const parts: string[] = [];
-        for (const tok of cue.words) {
+        const cueStartCs=Math.round(Math.max(0,cue.start)*100);
+        let plannedCs=0;
+        const useWordOffsets=cue.start>=0 && subtitleWordsMatchCue(cue) && cue.words.every(tok=>{
+          const offsetCs=Math.round(tok.start*100)-cueStartCs;
+          if(offsetCs<plannedCs)return false;
+          plannedCs=offsetCs+Math.max(1,Math.round((tok.end-tok.start)*100));
+          return plannedCs<=Math.round(cue.end*100)-cueStartCs;
+        });
+        // Only exact validated display words may supply explicit hard breaks.
+        // Other whitespace and soft breaks retain the legacy single space.
+        let textCursor=0;
+        const displayTokens=Array.from(cue.text.replace(/\\[Nn]/g,'  ').matchAll(/\S+/g));
+        const separators=subtitleWordsMatchCue(cue)?displayTokens.map((token,index)=>{
+          const start=token.index!;
+          const between=cue.text.slice(textCursor,start);
+          textCursor=start+token[0].length;
+          return between.match(/\\N/g)?.join('')||(index===0?'':' ');
+        }):cue.words.map((_,index)=>index===0?'':' ');
+        const trailingBreaks=subtitleWordsMatchCue(cue)?(cue.text.slice(textCursor).match(/\\N/g)?.join('')||''):'';
+        let elapsedCs=0;
+        for (const [index,tok] of cue.words.entries()) {
+          const offsetCs=useWordOffsets?Math.round(tok.start*100)-cueStartCs:elapsedCs;
+          const delayCs=Math.max(0,offsetCs-elapsedCs);
+          const delayTag=delayCs>0?`{\\k${delayCs}}`:'';
+          elapsedCs+=delayCs;
           const durationCs = Math.max(1, Math.round((tok.end - tok.start) * 100));
           const safeWord = this.sanitizeAssText(tok.text);
-          parts.push(`{\\k${durationCs}}${safeWord}`);
+          parts.push(`${separators[index]}${delayTag}{\\k${durationCs}}${safeWord}`);
+          elapsedCs+=durationCs;
         }
-        dialogueText = `${animationTag}${parts.join(' ')}`;
+        dialogueText = `${animationTag}${parts.join('')}${trailingBreaks}`;
       } else if (style === 'highlight' || style === 'podcast') {
         // Tokenize text preserving \N placement
         const rawTokens = cue.text.split(/\s+/).filter(Boolean);
@@ -1243,6 +1259,16 @@ export class CaptionService {
 
     if (validItems.length === 0) return null;
 
+    // Persisted item drag coordinates are authoritative even without the clip's
+    // mirrored preset config. Per-cue edits stay more specific than the item.
+    const placedCue = (cue: TimedCaptionCue, item: any): TimedCaptionCue => ({
+      ...cue,
+      ...(cue.position_x === undefined && Number.isFinite(item.caption.position_x)
+        ? {position_x:item.caption.position_x} : {}),
+      ...(cue.position_y === undefined && Number.isFinite(item.caption.position_y)
+        ? {position_y:item.caption.position_y,position_anchor:cue.position_anchor ?? 'bottom'} : {}),
+    });
+
     // Single item fast-path for maximum backward compatibility
     if (validItems.length === 1) {
       const item = validItems[0];
@@ -1272,7 +1298,7 @@ export class CaptionService {
         : rawCues;
 
       return {
-        cues: finalCues,
+        cues: finalCues.map(c => placedCue(c,item)),
         style: item.caption.style,
         position: item.caption.position,
         positionExplicit: item.caption.position_explicit === true,
@@ -1331,7 +1357,7 @@ export class CaptionService {
           : rawCue.words;
 
         aggregatedCues.push({
-          ...rawCue,
+          ...placedCue(rawCue,item),
           start: cueStart,
           end: cueEnd,
           words: translatedWords,
@@ -1360,7 +1386,7 @@ export class CaptionService {
     const { clip, targetAspectRatio = clip.aspect_ratio || '9:16', outputPath } = options;
 
     if (!isMongoConfigured) {
-      return { timingMode: 'segment', cues: [], assContent: '' };
+      throw new AppError('Database is not configured for requested captions.',503,'DATABASE_UNAVAILABLE');
     }
 
     const runGeneration = async (): Promise<CaptionGenerationResult> => {
@@ -1371,28 +1397,23 @@ export class CaptionService {
     let editorPositionExplicit = false;
     let editorPositionYNumeric: number | null = null;
     let editorCoveredEnd: number | null = null;
+    let editorProject: any = null;
 
-    try {
-      const { data: proj } = await dataRepository
-        .from('editor_projects')
-        .select('*')
-        .eq('clip_id', clip.id)
-        .eq('user_id', clip.user_id)
-        .maybeSingle();
-
-      if (proj && Array.isArray(proj.tracks)) {
-        const extracted = CaptionService.extractEditorCuesFromProject(proj);
-        if (extracted) {
-          editorCues = extracted.cues;
-          editorStyle = extracted.style || null;
-          editorPosition = extracted.position || null;
-          editorPositionExplicit = extracted.positionExplicit === true;
-          editorPositionYNumeric = typeof extracted.positionY === 'number' ? extracted.positionY : null;
-          editorCoveredEnd = editorProjectCoveredEnd(proj);
-        }
+    {
+      let proj:any;
+      if(Object.prototype.hasOwnProperty.call(options,'editorProjectSnapshot'))proj=options.editorProjectSnapshot;
+      else{
+        const {data,error}=await dataRepository.from('editor_projects').select('*').eq('clip_id',clip.id).eq('user_id',clip.user_id).maybeSingle();
+        if(error)throw new AppError('Saved caption edits could not be read. Retry before exporting.',503,'CAPTION_SOURCE_UNAVAILABLE');
+        proj=data;
       }
-    } catch (err: any) {
-      logger.warn(`Error checking EditorProject captions for clip ${clip.id}: ${err.message}`);
+      if(proj&&(proj.clip_id!==clip.id||proj.user_id!==clip.user_id))throw new AppError('Saved caption edits do not belong to this clip and owner.',409,'CAPTION_SOURCE_MISMATCH');
+      if(proj&&!Array.isArray(proj.tracks))throw new AppError('Saved caption tracks are invalid. Review before exporting.',409,'CAPTION_SOURCE_REQUIRED');
+      if(proj&&Array.isArray(proj.tracks)){
+        editorProject=proj;
+        const extracted=CaptionService.extractEditorCuesFromProject(proj);
+        if(extracted){editorCues=subtitleRenderCues(extracted.cues);editorStyle=extracted.style||null;editorPosition=extracted.position||null;editorPositionExplicit=extracted.positionExplicit===true;editorPositionYNumeric=typeof extracted.positionY==='number'?extracted.positionY:null;editorCoveredEnd=editorProjectCoveredEnd(proj);}
+      }
     }
 
     // 2. Load transcript for this project if needed
@@ -1403,10 +1424,19 @@ export class CaptionService {
       .eq('user_id', clip.user_id)
       .maybeSingle();
 
-    if (!editorCues && (transErr || !transcript)) {
-      logger.warn(`No transcript found for clip ${clip.id}, rendering without burned captions.`);
-      return { timingMode: 'segment', cues: [], assContent: '' };
+    if(transErr)throw new AppError('Caption transcript could not be read. Retry before exporting.',503,'CAPTION_SOURCE_UNAVAILABLE');
+
+    if (transcript) {
+      assertTranscriptUsable(transcript);
+      await assertSelectionSourceCurrent(clip.user_id,clip.project_id,(clip as any).selection_source_receipt,clip.source_storage_path);
     }
+
+    if(editorCues===null&&!transcript){
+      throw new AppError('Captions are enabled but no verified transcript or saved caption edit is available.',409,'CAPTION_SOURCE_REQUIRED');
+    }
+
+    const requestedCaptionDuration=Number(clip.end_seconds)-Number(clip.start_seconds)-Number(clip.trim_start_offset||0)-Number(clip.trim_end_offset||0);
+    if(editorCues!==null&&!transcript&&(editorCoveredEnd===null||requestedCaptionDuration>editorCoveredEnd+0.05))throw new AppError('The saved caption edit does not cover the extended interval and no transcript is available.',409,'CAPTION_SOURCE_REQUIRED');
 
     // Blur-fit band anchor: computed by the render pipeline for layouts whose
     // source does not fill the canvas vertically. Only applied when nobody set
@@ -1440,7 +1470,7 @@ export class CaptionService {
       mergedConfigPre.positionY !== undefined ||
       (prePo.positionY !== undefined && prePo.positionYDerived !== true);
     const bandY =
-      options.bandAnchorPositionY !== undefined &&
+      !editorProject && options.bandAnchorPositionY !== undefined &&
       !hasExplicitEditorPosition &&
       !hasExplicitConfigPosition &&
       (clip.caption_position ?? 'bottom') === 'bottom'
@@ -1497,7 +1527,12 @@ export class CaptionService {
             clip.end_seconds - clip.start_seconds -
             Number(clip.trim_start_offset || 0) - Number(clip.trim_end_offset || 0)
           ).toFixed(3));
-          if (effectiveDuration > coveredEnd + 0.05) {
+          // A materialized Producer cut has a non-linear source clock. Raw
+          // transcript append would resurrect removed or duplicate tail words.
+          const cutTimeline=editorProject?.settings?.producer_range_cut_v1;
+          const hasSourceCuts=cutTimeline&&Array.isArray(cutTimeline.cuts)&&cutTimeline.cuts.length>0;
+          if(hasSourceCuts&&(Math.abs(clip.start_seconds+Number(clip.trim_start_offset||0)-cutTimeline.source_start)>.001||Math.abs(clip.end_seconds-Number(clip.trim_end_offset||0)-cutTimeline.source_end)>.001))throw new AppError('This cut timeline needs caption review after source trim or extension. Saved captions were not regenerated.',409,'PRODUCER_CUT_REVIEW_REQUIRED');
+          if (!hasSourceCuts && effectiveDuration > coveredEnd + 0.05) {
             const fresh = this.extractCuesForClipSettings(transcript, clip, targetAspectRatio);
             const merged = mergeExtendedCues(editorCues, fresh.cues as any, coveredEnd);
             if (merged.appended > 0) {
@@ -1508,7 +1543,7 @@ export class CaptionService {
             }
           }
         } catch (extendErr: any) {
-          logger.warn(`Caption extend merge skipped for clip ${clip.id}: ${extendErr.message}`);
+          throw extendErr;
         }
       }
       if (preset && timingMode === 'segment') {
@@ -1531,20 +1566,25 @@ export class CaptionService {
       preset = extracted.preset;
     }
 
-    // Speaker-split captions (OpenShorts): in a two-speaker split layout,
-    // cues attributed to the top-half speaker anchor inside the top half.
-    // Grounded only: needs reframe keyframes + distinguishable speaker zones
-    // from the render pipeline; user/editor-positioned cues are never moved.
-    if (options.speakerSplit) {
-      const { cues: splitCues, attributedTop } = applySpeakerSplitToCues(
-        cues,
-        options.speakerSplit.keyframes,
-        { speaker1X: options.speakerSplit.speaker1X, speaker2X: options.speakerSplit.speaker2X }
-      );
-      if (attributedTop > 0) {
-        logger.info(`[Captions] Speaker-split: ${attributedTop}/${cues.length} cues anchored to the top-half speaker for clip ${clip.id}`);
-        cues = splitCues;
-      }
+    if (editorProject || options.automaticSceneWindows?.length) {
+      cues = applySceneCaptionPlacement(cues, {
+        project: editorProject || quickCaptionProject(Number(clip.duration_seconds)||Number(clip.end_seconds)-Number(clip.start_seconds)), sourceWidth: options.sourceWidth, sourceHeight: options.sourceHeight,
+        fallbackLayout: options.sceneLayoutFallback, automaticWindows:options.automaticSceneWindows,
+        fontSize: preset?.fontSize, maxLines: preset?.maxLines, maxCharsPerLine: preset?.maxCharsPerLine,
+        explicitConfigPosition: hasExplicitConfigPosition || (clip.caption_position ?? 'bottom') !== 'bottom',
+      });
+    } else if (options.speakerSplit && !hasExplicitEditorPosition && !hasExplicitConfigPosition) {
+      cues = cues.map(c => c.position_x !== undefined || c.position_y !== undefined ? c : ({...c, position_y:0.5, position_anchor:'center'}));
+    }
+
+    // Actual editor exports must use the same per-cue preset bounds as preview.
+    // Placement has already split scene/position boundaries. Keep explicit other
+    // preset overrides untouched and never manufacture or rewrite word timings.
+    if (preset) {
+      cues = cues.flatMap(cue => cue.presetOverride && cue.presetOverride !== preset!.presetId
+        ? [cue]
+        : regroupCuesForPreset([cue], preset!).cues as TimedCaptionCue[]);
+      cues = finalizeAutomaticFitCaptionGrowth(cues,preset);
     }
 
     const isKinetic = Boolean(

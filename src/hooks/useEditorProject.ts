@@ -1,3 +1,12 @@
+import {duplicateCaptionPayload} from '../../server/src/shared/duplicateCaptionPayload';
+import {constantSpeedSourceSplit} from '../../server/src/shared/constantSpeedSourceSplit';
+import {manualCaptionTextEdit} from '../../server/src/shared/manualCaptionTextEdit';
+import { getCurrentAuthOwner, ownerMismatch } from '../lib/authOwner';
+import { useAuth } from '../context/AuthContext';
+import { waitForDrain } from '../lib/editorSaveCoordinator';
+import {normalizeHookTiming} from '../../server/src/shared/hookDisplayMode';
+import {cueListsEqual} from '../lib/cuePosition';
+import { editorReframeSourceKey } from '../../server/src/shared/editorReframeSourceKey';
 import { useState, useEffect, useCallback, useRef } from 'react';
 import {
   EditorProject,
@@ -10,8 +19,9 @@ import {
 import { clipRenderService } from '../services/clipRenderService';
 import { proEditorService } from '../services/proEditorService';
 import { useEditorHistory } from './useEditorHistory';
+import {acknowledgeEditorVersion} from '../lib/editorSaveState';
 import { useEditorAutosave } from './useEditorAutosave';
-import { healCaptionTracks, mergeExtendedCues } from '../lib/captionExtendMerge';
+import { healCaptionTracks, initCoveredEnd } from '../lib/captionExtendMerge';
 import {
   applyRippleCutToProject,
   applyBatchRippleCuts,
@@ -28,6 +38,8 @@ export interface UpdateProjectOptions {
 
 export interface UseEditorProjectReturn {
   loading: boolean;
+  /** True while a previous editor for this clip is still finishing its last save and has taken longer than expected. */
+  drainSlow: boolean;
   error: string | null;
   clip: RenderedClip | null;
   project: EditorProject | null;
@@ -41,7 +53,10 @@ export interface UseEditorProjectReturn {
   canRedo: boolean;
   saveStatus: 'saved' | 'saving' | 'dirty' | 'error';
   lastSavedAt: Date | null;
+  persistedReframeSourceKey: string | null;
   saveError: string | null;
+  /** True only when the server rejected the save because a newer revision exists (not a transient failure). */
+  saveConflict: boolean;
   saveNow: () => Promise<boolean>;
   undo: () => void;
   redo: () => void;
@@ -108,27 +123,9 @@ function deriveCaptionCuesFromProject(project: EditorProject): TimedCaptionCue[]
   return aggregated;
 }
 
-// Content equality over the fields the transcript panel and preview render.
-function cueListsEqual(a: TimedCaptionCue[], b: TimedCaptionCue[]): boolean {
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    const x = a[i];
-    const y = b[i];
-    if (x.id !== y.id || x.start !== y.start || x.end !== y.end || x.text !== y.text) return false;
-    const xw = x.words || [];
-    const yw = y.words || [];
-    if (xw.length !== yw.length) return false;
-    for (let k = 0; k < xw.length; k++) {
-      if (xw[k].start !== yw[k].start || xw[k].end !== yw[k].end || xw[k].text !== yw[k].text) {
-        return false;
-      }
-    }
-  }
-  return true;
-}
-
 export function useEditorProject(clipId: string | undefined): UseEditorProjectReturn {
   const [loading, setLoading] = useState<boolean>(true);
+  const [drainSlow, setDrainSlow] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
 
   const [clip, setClip] = useState<RenderedClip | null>(null);
@@ -139,17 +136,43 @@ export function useEditorProject(clipId: string | undefined): UseEditorProjectRe
   const [watermarkRequired, setWatermarkRequired] = useState<boolean>(false);
   const [cues, setCues] = useState<TimedCaptionCue[]>([]);
   const [timingMode, setTimingMode] = useState<string>('segment');
+  const loadSequenceRef = useRef(0);
+  const cancelWaitRef = useRef<(() => void) | null>(null);
+  const { user: authUser } = useAuth();
+  const localEditSequenceRef = useRef(0);
+  const activeClipIdRef = useRef(clipId);
+  activeClipIdRef.current = clipId;
 
   const { canUndo, canRedo, pushHistory, undo: historyUndo, redo: historyRedo, resetHistory } =
     useEditorHistory(project);
 
-  const { saveStatus, lastSavedAt, saveError, saveNow, markDirty } = useEditorAutosave(
+  const [persistedReframeSourceKey, setPersistedReframeSourceKey] = useState<string | null>(null);
+  // A generic Saved transition can describe an older in-flight payload while
+  // the editor already contains a newer edit. Invalidate from these exact
+  // server responses, after BOTH project and clip synchronization succeeded.
+  const handleSavedReframeSource = useCallback((savedProject: EditorProject, savedClip?: RenderedClip) => {
+    if (savedClip && savedClip.id === activeClipIdRef.current) {
+      setClip(current=>current?.id===savedClip.id?savedClip:current);
+      setPersistedReframeSourceKey(editorReframeSourceKey(savedClip, savedProject));
+    }
+  }, []);
+  const handleProjectVersionAck=useCallback((savedProject:EditorProject)=>{
+    setProject(current=>acknowledgeEditorVersion(current,savedProject));
+  },[]);
+  const { saveStatus, lastSavedAt, saveError, saveConflict, acknowledgeExternalLoad, saveNow, markDirty } = useEditorAutosave(
     project,
-    clip
+    clip,
+    { onSaved: handleSavedReframeSource,onProjectVersionAck:handleProjectVersionAck }
   );
 
   const loadData = useCallback(async (options?: { silent?: boolean }) => {
     if (!clipId) return;
+    cancelWaitRef.current?.();
+    const ownerAtStart = getCurrentAuthOwner();
+    if (!ownerAtStart) { setError('Sign in to open this clip.'); setLoading(false); return; }
+    const sequence = ++loadSequenceRef.current;
+    const editSequence = localEditSequenceRef.current;
+    const isCurrent = () => sequence === loadSequenceRef.current && activeClipIdRef.current === clipId && getCurrentAuthOwner() === ownerAtStart;
     const isSilent = Boolean(options?.silent);
     if (!isSilent) {
       setLoading(true);
@@ -157,21 +180,21 @@ export function useEditorProject(clipId: string | undefined): UseEditorProjectRe
     setError(null);
 
     try {
+      // A previous editor for this clip may still be draining its last save: load the live revision only after it settles.
+      // Waits for every drain on this clip (conservative). The coordinator supports owner/project scoping, but the auth user id is not yet proven equal to project.user_id, so it is not used here.
+      const ac = new AbortController();
+      cancelWaitRef.current = () => ac.abort();
+      const drained = await waitForDrain(clipId, () => { if (isCurrent()) setDrainSlow(true); }, 20000, { user: ownerAtStart, signal: ac.signal });
+      if (!drained || !isCurrent()) { setDrainSlow(false); return; }
+      setDrainSlow(false);
       const [editorData, captionData] = await Promise.all([
         clipRenderService.getClipEditorData(clipId),
         clipRenderService.getClipCaptions(clipId).catch(() => ({ timingMode: 'segment', cues: [] })),
       ]);
 
+      if (!isCurrent() || editSequence !== localEditSequenceRef.current) return;
       const c = editorData.clip;
-      setClip(c);
-
-      const cleanSrc = editorData.cleanSourceUrl || null;
-      const renderedSrc = editorData.renderedPreviewUrl || null;
-      setWatermarkRequired(editorData.watermarkRequired === true);
-      setCleanSourceUrl(cleanSrc);
-      setRenderedPreviewUrl(renderedSrc);
-      // Prioritize clean source for editing canvas, fall back to previewUrl
-      setPreviewUrl(cleanSrc || editorData.previewUrl || renderedSrc || null);
+      if (!c || c.id !== clipId) throw new Error('The editor response did not match the requested clip.');
 
       let proj = editorData.editorProject;
       if (!proj) {
@@ -179,12 +202,27 @@ export function useEditorProject(clipId: string | undefined): UseEditorProjectRe
         proj = await proEditorService.getOrCreateEditorProject(clipId);
       }
 
+      if (!isCurrent() || editSequence !== localEditSequenceRef.current) return;
+      if (!proj || proj.clip_id !== clipId) throw new Error('The editor project did not match the requested clip.');
+      if (ownerMismatch(proj.user_id, ownerAtStart) || (c.user_id && ownerMismatch(c.user_id, ownerAtStart))) throw new Error('This clip belongs to a different account.');
+      // Raw server-revision boundary: acknowledge BEFORE any healing below can mark the document dirty, so a repair edit it makes still saves.
+      // No await sits between the guard above and the apply below, so no local edit can interleave.
+      acknowledgeExternalLoad(proj.version);
+      setClip(c);
+      const cleanSrc = editorData.cleanSourceUrl || null;
+      const renderedSrc = editorData.renderedPreviewUrl || null;
+      setWatermarkRequired(editorData.watermarkRequired === true);
+      setCleanSourceUrl(cleanSrc);
+      setRenderedPreviewUrl(renderedSrc);
+      setPreviewUrl(cleanSrc || editorData.previewUrl || renderedSrc || null);
+
       // Prioritize canonical cues saved in EditorProject across all active caption items
       const capTrack = proj?.tracks?.find((t: any) => t.type === 'CAPTION' && !t.hidden);
       let projCaptionCues: TimedCaptionCue[] | null = null;
       if (capTrack && Array.isArray(capTrack.items)) {
         const validItems = capTrack.items.filter(
-          (i: any) => !i.hidden && i.caption && Array.isArray(i.caption.cues) && i.caption.cues.length > 0
+          (i: any) => !i.hidden && i.caption && Array.isArray(i.caption.cues) &&
+            (i.caption.cues.length > 0 || (Number.isFinite(i.caption.cues_covered_end) && i.caption.cues_covered_end >= 0))
         );
         if (validItems.length > 0) {
           validItems.sort((a: any, b: any) => (a.timeline_start || 0) - (b.timeline_start || 0));
@@ -224,7 +262,7 @@ export function useEditorProject(clipId: string | undefined): UseEditorProjectRe
           projCaptionCues = aggregated;
         }
       }
-      const initialCues = (Array.isArray(projCaptionCues) && projCaptionCues.length > 0)
+      const initialCues = Array.isArray(projCaptionCues)
         ? projCaptionCues
         : (captionData.cues || []);
 
@@ -236,56 +274,73 @@ export function useEditorProject(clipId: string | undefined): UseEditorProjectRe
       );
 
       if (proj) {
-        // Guarantee that the CAPTION track has cues populated if empty
-        if (initialCues.length > 0 && Array.isArray(proj.tracks)) {
-          const capTrack = proj.tracks.find((t: any) => t.type === 'CAPTION');
-          if (capTrack && capTrack.items.length > 0) {
-            const capItem = capTrack.items[0];
-            if (!capItem.caption) {
-              capItem.caption = { cues: initialCues, style: 'clean' };
-            } else if (!Array.isArray(capItem.caption.cues) || capItem.caption.cues.length === 0) {
-              capItem.caption.cues = initialCues;
-            } else if (
-              projCaptionCues &&
-              Array.isArray(captionData.cues) &&
-              captionData.cues.length > 0
-            ) {
-              // Beyond-candidate extend heal, per visible caption item (any
-              // timeline offset): append only the newly exposed span past each
-              // item's cues_covered_end marker. Existing cues - user edits and
-              // deletions - are never regenerated or resurrected.
-              const { tracks: healed, appended, markersChanged } = healCaptionTracks(
-                proj.tracks,
-                captionData.cues as any,
-                proj.canvas?.duration
-              );
-              if (markersChanged) {
-                proj = { ...proj, tracks: healed };
-                markDirty();
-              }
-              if (appended > 0) {
-                // Reflect the appended span in the transcript panel view too.
-                const panelMax = projCaptionCues.reduce((m, c) => Math.max(m, c.end || 0), 0);
-                const view = mergeExtendedCues(projCaptionCues as any, captionData.cues as any, panelMax);
-                if (view.appended > 0) setCues(view.cues as any);
-              }
+        if (Array.isArray(proj.tracks)) {
+          if (projCaptionCues !== null && Array.isArray(captionData.cues) && captionData.cues.length > 0) {
+            // Empty saved cues with coverage are an intentional edit. Only
+            // speech beyond that saved coverage may be appended on extension.
+            const { tracks, appended, markersChanged } = healCaptionTracks(proj.tracks, captionData.cues as any, proj.canvas?.duration);
+            if (markersChanged) {
+              proj = { ...proj, tracks };
+              markDirty();
             }
+            if (appended > 0) {
+              const healedCues = deriveCaptionCuesFromProject(proj) || [];
+              setCues(healedCues);
+              setTimingMode(healedCues.some(cue => Array.isArray(cue.words) && cue.words.length > 0) ? 'word' : 'segment');
+            }
+          } else if (projCaptionCues === null && initialCues.length > 0) {
+            // Legacy uninitialized items may still be seeded. Do not refill
+            // a known saved empty edit or change a hidden captions-off track.
+            const uninitializedTrack = proj.tracks.find((track: any) => track.type === 'CAPTION' && !track.hidden);
+            const item = uninitializedTrack?.items?.find((entry: any) => !entry.hidden);
+            if (item && !item.caption) item.caption = { cues: initialCues, style: 'clean' };
+            else if (item?.caption && (!Array.isArray(item.caption.cues) || item.caption.cues.length === 0)) item.caption.cues = initialCues;
           }
         }
         setProject(proj);
+        setPersistedReframeSourceKey(editorReframeSourceKey(c, proj));
         resetHistory(proj);
       }
     } catch (err: any) {
-      setError(err.message || 'Failed to load clip editor data.');
+      if (isCurrent() && editSequence === localEditSequenceRef.current) setError(err.message || 'Failed to load clip editor data.');
     } finally {
-      if (!isSilent) {
+      if (isCurrent() && !isSilent) {
         setLoading(false);
       }
     }
-  }, [clipId, resetHistory]);
+  }, [clipId, resetHistory, acknowledgeExternalLoad]);
+
+  // Account change (sign-out or another account): drop everything of the previous account (project, clip, cues, media, history),
+  // invalidate any load still in flight, and cancel a pending wait. Its unsaved drafts stay in scoped storage under its own user id
+  // and are never listed for another account.
+  const loadDataRef = useRef(loadData);
+  loadDataRef.current = loadData;
+  const prevAuthIdRef = useRef<string | undefined>(authUser?.id);
+  useEffect(() => {
+    const id = authUser?.id;
+    const prev = prevAuthIdRef.current;
+    prevAuthIdRef.current = id;
+    if (prev === id) return;
+    loadSequenceRef.current++;
+    if (cancelWaitRef.current) cancelWaitRef.current();
+    setProject(null); setClip(null); setCues([]);
+    setCleanSourceUrl(null); setRenderedPreviewUrl(null); setPreviewUrl(null); setPersistedReframeSourceKey(null);
+    setDrainSlow(false);
+    resetHistory();
+    // Restart the load for the account that is signed in now (it refuses a clip that is not theirs); signed out shows the sign-in message instead of loading forever.
+    if (id) { void loadDataRef.current({}); } else { setError('Sign in to open this clip.'); setLoading(false); }
+  }, [authUser?.id, resetHistory]);
 
   useEffect(() => {
+    setClip(null);
+    setProject(null);
+    setCues([]);
+    setCleanSourceUrl(null);
+    setRenderedPreviewUrl(null);
+    setPreviewUrl(null);
+    setPersistedReframeSourceKey(null);
     loadData();
+    return () => { loadSequenceRef.current++; cancelWaitRef.current?.(); };
   }, [loadData]);
 
   // The transcript panel and preview caption overlay read a separate `cues`
@@ -321,6 +376,7 @@ export function useEditorProject(clipId: string | undefined): UseEditorProjectRe
       updater: (prev: EditorProject) => EditorProject,
       options?: UpdateProjectOptions
     ) => {
+      localEditSequenceRef.current++;
       const recordHistory = options?.recordHistory ?? true;
       const shouldMarkDirty = options?.markAsDirty ?? true;
 
@@ -329,7 +385,7 @@ export function useEditorProject(clipId: string | undefined): UseEditorProjectRe
         if (recordHistory) {
           pushHistory(prev);
         }
-        const next = updater(prev);
+        const next = normalizeHookTiming(updater(prev) as any) as unknown as EditorProject;
         if (shouldMarkDirty) {
           markDirty();
         }
@@ -342,6 +398,7 @@ export function useEditorProject(clipId: string | undefined): UseEditorProjectRe
   // Commit a completed user interaction (like dragging or trimming) with its pre-operation snapshot
   const commitProject = useCallback(
     (preOperationProject: EditorProject) => {
+      localEditSequenceRef.current++;
       pushHistory(preOperationProject);
       markDirty();
     },
@@ -353,6 +410,7 @@ export function useEditorProject(clipId: string | undefined): UseEditorProjectRe
     if (!project) return;
     const prev = historyUndo(project);
     if (prev) {
+      localEditSequenceRef.current++;
       setProject(prev);
       markDirty();
     }
@@ -363,6 +421,7 @@ export function useEditorProject(clipId: string | undefined): UseEditorProjectRe
     if (!project) return;
     const next = historyRedo(project);
     if (next) {
+      localEditSequenceRef.current++;
       setProject(next);
       markDirty();
     }
@@ -418,61 +477,24 @@ export function useEditorProject(clipId: string | undefined): UseEditorProjectRe
   // Update cue text (invalidates stale tokens safely)
   const updateCueText = useCallback(
     (cueId: string, newText: string) => {
-      let updatedWordsForCue: any[] = [];
-      setCues((prev) =>
-        prev.map((c) => {
-          if (c.id !== cueId) return c;
-          // Re-tokenize words to prevent stale word highlights
-          const words = newText.trim().split(/\s+/).filter(Boolean);
-          const duration = Math.max(0.1, c.end - c.start);
-          const wordDuration = duration / Math.max(1, words.length);
-
-          const updatedWords = words.map((w, idx) => ({
-            text: w,
-            word: w,
-            start: Number((c.start + idx * wordDuration).toFixed(3)),
-            end: Number((c.start + (idx + 1) * wordDuration).toFixed(3)),
-            confidence: 1.0,
-          }));
-          updatedWordsForCue = updatedWords;
-
-          return {
-            ...c,
-            text: newText,
-            words: updatedWords,
-          };
-        })
-      );
-
-      // Also sync into Caption track in EditorProject
-      updateProject((prev) => ({
-        ...prev,
-        tracks: prev.tracks.map((t) => {
-          if (t.type !== 'CAPTION') return t;
-          return {
-            ...t,
-            items: t.items.map((item) => {
-              if (!item.caption) return item;
-              const sourceCues = Array.isArray(item.caption.cues) && item.caption.cues.length > 0
-                ? item.caption.cues
-                : cues;
-              return {
-                ...item,
-                caption: {
-                  ...item.caption,
-                  cues: sourceCues.map((c) =>
-                    c.id === cueId
-                      ? {
-                          ...c,
-                          text: newText,
-                          words: updatedWordsForCue.length > 0 ? updatedWordsForCue : c.words,
-                        }
-                      : c
-                  ),
-                },
-              };
-            }),
-          };
+      // Build each state's replacement from its own cue. State updater
+      // scheduling must not decide which words are persisted to the project.
+      const updateCue = (cue: TimedCaptionCue): TimedCaptionCue => {
+        if (cue.id !== cueId) return cue;
+        return manualCaptionTextEdit(cue, newText);
+      };
+      setCues(previous => previous.map(updateCue));
+      updateProject(previous => ({
+        ...previous,
+        tracks: previous.tracks.map(track => track.type !== 'CAPTION' ? track : {
+          ...track,
+          items: track.items.map(item => !item.caption ? item : {
+            ...item,
+            caption: {
+              ...item.caption,
+              cues: (Array.isArray(item.caption.cues) ? item.caption.cues : cues).map(updateCue),
+            },
+          }),
         }),
       }));
     },
@@ -526,6 +548,10 @@ export function useEditorProject(clipId: string | undefined): UseEditorProjectRe
                   ...item,
                   caption: {
                     ...item.caption,
+                    cues_covered_end: Math.max(
+                      Number.isFinite(item.caption.cues_covered_end) && Number(item.caption.cues_covered_end) >= 0 ? Number(item.caption.cues_covered_end) : 0,
+                      initCoveredEnd(item.caption.cues)
+                    ),
                     cues: item.caption.cues.filter((c) => c.id !== cueId),
                   },
                 };
@@ -560,7 +586,7 @@ export function useEditorProject(clipId: string | undefined): UseEditorProjectRe
               })
             : c.words;
 
-          const updatedText = c.text.replace(regex, replacementWord);
+          const updatedText = c.text.replace(regex, () => replacementWord);
           if (updatedText !== c.text || hasChange) {
             return {
               ...c,
@@ -580,7 +606,7 @@ export function useEditorProject(clipId: string | undefined): UseEditorProjectRe
             ...t,
             items: t.items.map((item) => {
               if (!item.caption) return item;
-              const sourceCues = Array.isArray(item.caption.cues) && item.caption.cues.length > 0
+              const sourceCues = Array.isArray(item.caption.cues)
                 ? item.caption.cues
                 : cues;
               return {
@@ -598,7 +624,7 @@ export function useEditorProject(clipId: string | undefined): UseEditorProjectRe
                       : c.words;
                     return {
                       ...c,
-                      text: c.text.replace(regex, replacementWord),
+                      text: c.text.replace(regex, () => replacementWord),
                       words: updatedWords,
                     };
                   }),
@@ -689,6 +715,11 @@ export function useEditorProject(clipId: string | undefined): UseEditorProjectRe
         if (!item || splitTime <= item.timeline_start || splitTime >= item.timeline_end) return prev;
 
         const splitOffset = splitTime - item.timeline_start;
+        // Constant-speed source footage must split at its media clock, not
+        // its edited timeline clock. Preserve separate generated-item paths.
+        const constantMedia=(item.type==='VIDEO'||item.type==='AUDIO')&&!item.is_freeze&&!item.is_title_card&&!item.speed?.speed_ramp;
+        const sourceSplit=constantMedia?constantSpeedSourceSplit(item,splitTime):item.source_start+splitOffset;
+        if(sourceSplit===undefined)return prev;
         const firstEnd = splitTime;
         const secondStart = splitTime;
 
@@ -733,7 +764,7 @@ export function useEditorProject(clipId: string | undefined): UseEditorProjectRe
         const firstItem: EditorTrackItem = {
           ...item,
           timeline_end: firstEnd,
-          source_end: item.source_start + splitOffset,
+          source_end: sourceSplit,
           keyframes: firstKeyframes,
           caption: firstCaption,
         };
@@ -742,7 +773,7 @@ export function useEditorProject(clipId: string | undefined): UseEditorProjectRe
           ...JSON.parse(JSON.stringify(item)),
           id: crypto.randomUUID(),
           timeline_start: secondStart,
-          source_start: item.source_start + splitOffset,
+          source_start: sourceSplit,
           keyframes: secondKeyframes,
           caption: secondCaption,
         };
@@ -835,6 +866,7 @@ export function useEditorProject(clipId: string | undefined): UseEditorProjectRe
           id: crypto.randomUUID(),
           timeline_start: item.timeline_end,
           timeline_end: item.timeline_end + dur,
+          caption: duplicateCaptionPayload(item.caption,item.timeline_start,item.timeline_end,()=>crypto.randomUUID()),
         };
 
         return {
@@ -855,6 +887,7 @@ export function useEditorProject(clipId: string | undefined): UseEditorProjectRe
 
   return {
     loading,
+    drainSlow,
     error,
     clip,
     project,
@@ -868,7 +901,9 @@ export function useEditorProject(clipId: string | undefined): UseEditorProjectRe
     canRedo,
     saveStatus,
     lastSavedAt,
+    persistedReframeSourceKey,
     saveError,
+    saveConflict,
     saveNow,
     undo,
     redo,

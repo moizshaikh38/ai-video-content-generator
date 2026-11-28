@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import {headObject,signObjectGet} from './objectStorageService.js';
+import {isAllowedClientEditorSourcePath} from '../utils/editorAssetValidator.js';
 import { dataRepository } from '../db/repositories/dataRepository.js';
 import {
   AppError,
@@ -88,7 +90,65 @@ export class MediaAssetService {
       .maybeSingle();
 
     if (error || !data) return null;
-    return data as MediaAssetRecord;
+    return this.resolveGeneratedAsset(data as MediaAssetRecord, userId);
+  }
+
+  /** Generated library entries identify rendered output, never original footage.
+   * Resolve again at read time so historical misindexed rows cannot bypass this.
+   * This does not materialize storage or change render-freshness rollout policy.
+   */
+  private static async resolveGeneratedAsset(asset: MediaAssetRecord, userId: string): Promise<MediaAssetRecord | null> {
+    if (asset.source_type !== 'GENERATED_CLIP') return asset;
+    if (!asset.clip_id || asset.user_id !== userId) return null;
+    const { data: clip, error } = await dataRepository.from('clips').select('*')
+      .eq('id', asset.clip_id).eq('user_id', userId).maybeSingle();
+    const output = clip?.output_storage_path;
+    if (error || !clip || clip.render_status !== 'ready' || typeof output !== 'string' ||
+        !output.startsWith(`users/${userId}/`) || !isAllowedClientEditorSourcePath(userId, output) || output === clip.source_storage_path) return null;
+    return { ...asset, storage_path: output };
+  }
+
+  /** Exact selected owned library preview, without changing saved references.
+   * A short-lived URL identifies this output, not latest-editor freshness.
+   */
+  public static async selectedVideoPreview(id:string,userId:string,expectedKey:string):Promise<{signedUrl:string;expiresInSeconds:number}> {
+    const resolve=async()=>{
+      const asset=await this.getAsset(id,userId);
+      if(!asset||asset.media_type!=='VIDEO'||!['PROJECT_SOURCE','GENERATED_CLIP'].includes(asset.source_type)||
+         asset.storage_path!==expectedKey||!expectedKey.startsWith(`users/${userId}/`)||!isAllowedClientEditorSourcePath(userId,expectedKey))
+        throw new AppError('Selected media is no longer available. Choose it again.',409,'ASSET_NOT_AVAILABLE');
+      if(asset.source_type==='PROJECT_SOURCE'){
+        const {data:project,error}=await dataRepository.from('projects').select('*').eq('id',asset.project_id).eq('user_id',userId).maybeSingle();
+        if(error||!project||project.source_storage_path!==expectedKey)throw new AppError('Selected project source changed.',409,'ASSET_NOT_AVAILABLE');
+      }
+      return asset.source_type==='GENERATED_CLIP'?'clips' as const:'source' as const;
+    };
+    const bucket=await resolve();
+    const head=await headObject(bucket,expectedKey);
+    if(!Number.isSafeInteger(head.size)||head.size<=0||head.size>16*1024*1024||!head.etag||head.etag.startsWith('W/'))throw new AppError('Selected media is outside the bounded preview scope.',409,'ASSET_NOT_AVAILABLE');
+    if(await resolve()!==bucket)throw new AppError('Selected media changed.',409,'ASSET_NOT_AVAILABLE');
+    if(bucket==='clips'){
+      const asset=await this.getAsset(id,userId);
+      if(!asset?.clip_id||asset.storage_path!==expectedKey)throw new AppError('Selected clip changed.',409,'ASSET_NOT_AVAILABLE');
+      const {ClipRenderService}=await import('./clipRenderService.js');
+      // Keep existing source, freshness-rollout and export entitlement checks.
+      const preview=await ClipRenderService.getSignedPreviewUrl(asset.clip_id,userId,undefined,expectedKey);
+      if(await resolve()!==bucket)throw new AppError('Selected clip changed.',409,'ASSET_NOT_AVAILABLE');
+      return preview;
+    }
+    return {signedUrl:await signObjectGet(bucket,expectedKey,undefined,{versionId:head.versionId}),expiresInSeconds:300};
+  }
+
+  /** Concurrent first opens converge on one row without rewriting legacy IDs. */
+  private static async createIndexedAsset(userId:string,binding:string,data:Partial<MediaAssetRecord>):Promise<MediaAssetRecord>{
+    const hash=crypto.createHash('sha256').update(JSON.stringify([userId,binding])).digest('hex');
+    const id=`${hash.slice(0,8)}-${hash.slice(8,12)}-4${hash.slice(13,16)}-a${hash.slice(17,20)}-${hash.slice(20,32)}`;
+    try{return await this.createAsset(userId,{...data,id});}
+    catch(error){
+      const {data:existing,error:readError}=await dataRepository.from('media_assets').select('*').eq('id',id).eq('user_id',userId).maybeSingle();
+      if(!readError&&existing&&existing.source_type===data.source_type&&existing.project_id===data.project_id&&existing.clip_id===(data.clip_id??null))return existing as MediaAssetRecord;
+      throw error;
+    }
   }
 
   /**
@@ -117,19 +177,26 @@ export class MediaAssetService {
       throw new AppError('Project not found or access denied.', 404, 'PROJECT_NOT_FOUND');
     }
 
-    const indexedAssets: MediaAssetRecord[] = [];
-
-    // Check if source video is already indexed
-    const { data: existingSource } = await dataRepository
-      .from('media_assets')
-      .select('*')
-      .eq('project_id', projectId)
-      .eq('user_id', userId)
-      .eq('source_type', 'PROJECT_SOURCE')
-      .maybeSingle();
+    // Bound this explicit synchronization before any index mutation. Existing
+    // rows are read once, not once per clip. Large libraries need paging first.
+    const {data:clips,error:clipsError}=await dataRepository.from('clips').select('*')
+      .eq('project_id',projectId).eq('user_id',userId).limit(101);
+    const {data:existingAssets,error:assetsError}=await dataRepository.from('media_assets').select('*')
+      .eq('project_id',projectId).eq('user_id',userId).limit(301);
+    if(clipsError||assetsError||!Array.isArray(clips)||!Array.isArray(existingAssets))throw new AppError('Could not read project media for synchronization.',503,'DATABASE_ERROR');
+    if(clips.length>100||existingAssets.length>300)throw new AppError('This project library needs paged synchronization before loading.',409,'MEDIA_LIBRARY_SYNC_LIMIT');
+    const indexedAssets:MediaAssetRecord[]=[];
+    const sources=existingAssets.filter(a=>a.source_type==='PROJECT_SOURCE');
+    if(sources.length>1)throw new AppError('Project source library identity needs review.',409,'MEDIA_LIBRARY_IDENTITY_CONFLICT');
+    const existingSource=sources[0];
+    const generated=new Map<string,MediaAssetRecord>();
+    for(const row of existingAssets.filter(a=>a.source_type==='GENERATED_CLIP')){
+      if(row.clip_id&&generated.has(row.clip_id))throw new AppError('Generated library identity needs review.',409,'MEDIA_LIBRARY_IDENTITY_CONFLICT');
+      if(row.clip_id)generated.set(row.clip_id,row as MediaAssetRecord);
+    }
 
     if (!existingSource && project.source_storage_path) {
-      const sourceAsset = await this.createAsset(userId, {
+      const sourceAsset = await this.createIndexedAsset(userId, `PROJECT_SOURCE:${projectId}`, {
         project_id: projectId,
         source_type: 'PROJECT_SOURCE',
         media_type: 'VIDEO',
@@ -150,21 +217,14 @@ export class MediaAssetService {
       indexedAssets.push(existingSource as MediaAssetRecord);
     }
 
-    // 2. Fetch all clips for this project and index rendered/ready clips
-    const { data: clips } = await dataRepository
-      .from('clips')
-      .select('*')
-      .eq('project_id', projectId)
-      .eq('user_id', userId);
-
     if (Array.isArray(clips)) {
       for (const clip of clips) {
-        const { data: existingClipAsset } = await dataRepository
-          .from('media_assets')
-          .select('*')
-          .eq('clip_id', clip.id)
-          .eq('user_id', userId)
-          .maybeSingle();
+        // Only a published output is a generated clip. Source footage is indexed
+        // separately above and must never stand in for this chosen clip.
+        if (clip.render_status !== 'ready' || typeof clip.output_storage_path !== 'string' ||
+            !clip.output_storage_path.startsWith(`users/${userId}/`) || !isAllowedClientEditorSourcePath(userId, clip.output_storage_path) ||
+            clip.output_storage_path === clip.source_storage_path) continue;
+        const existingClipAsset=generated.get(clip.id);
 
         if (!existingClipAsset) {
           const duration = clip.end_seconds && clip.start_seconds
@@ -172,14 +232,14 @@ export class MediaAssetService {
             : clip.duration_seconds || null;
 
           const tags = Array.isArray(clip.tags) ? clip.tags : [];
-          const clipAsset = await this.createAsset(userId, {
+          const clipAsset = await this.createIndexedAsset(userId, `GENERATED_CLIP:${clip.id}`, {
             project_id: projectId,
             clip_id: clip.id,
             source_type: 'GENERATED_CLIP',
             media_type: 'VIDEO',
             provider: 'vireo',
             provider_asset_id: clip.id,
-            storage_path: clip.rendered_storage_path || clip.source_storage_path || null,
+            storage_path: clip.output_storage_path,
             title: clip.title || `Clip #${clip.id.slice(0, 8)}`,
             description: clip.explanation || clip.summary || '',
             tags: ['clip', clip.aspect_ratio || '9:16', ...tags],
@@ -191,7 +251,15 @@ export class MediaAssetService {
           });
           indexedAssets.push(clipAsset);
         } else {
-          indexedAssets.push(existingClipAsset as MediaAssetRecord);
+          const resolved={...existingClipAsset,storage_path:clip.output_storage_path};
+          if (resolved) {
+            if (resolved.storage_path !== existingClipAsset.storage_path) {
+              const { error } = await dataRepository.from('media_assets').update({ storage_path: resolved.storage_path })
+                .eq('id', resolved.id).eq('user_id', userId).eq('source_type', 'GENERATED_CLIP');
+              if (error) throw new AppError('Failed to refresh generated media identity.', 500, 'DATABASE_ERROR');
+            }
+            indexedAssets.push(resolved);
+          }
         }
       }
     }
@@ -238,7 +306,9 @@ export class MediaAssetService {
     // Score and rank user assets
     const scoredUserItems: NormalizedMediaItem[] = [];
 
-    for (const asset of userAssets) {
+    for (const savedAsset of userAssets) {
+      const asset = await this.resolveGeneratedAsset(savedAsset, userId);
+      if (!asset) continue;
       // Filter out duration bounds if specified
       if (typeof filter.min_duration === 'number' && typeof asset.duration === 'number' && asset.duration < filter.min_duration) {
         continue;
@@ -409,7 +479,8 @@ export class MediaAssetService {
       .eq('user_id', userId);
 
     const allAssets: MediaAssetRecord[] = Array.isArray(allRaw) ? allRaw : [];
-    const candidates = allAssets.filter((a) => a.id !== target.id);
+    const resolvedAssets = await Promise.all(allAssets.map(asset => this.resolveGeneratedAsset(asset, userId)));
+    const candidates = resolvedAssets.filter((a): a is MediaAssetRecord => a !== null && a.id !== target.id);
 
     const scored = candidates.map((c) => {
       let simScore = 0;

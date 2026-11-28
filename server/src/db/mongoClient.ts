@@ -12,6 +12,8 @@ try {
 
 let client: MongoClient | null = null;
 let connecting: Promise<Db> | null = null;
+let pendingClient:MongoClient|null=null;
+let connectionGeneration=0;
 
 export const isMongoConfigured = Boolean(config.mongodbUri && config.mongodbDbName);
 
@@ -28,16 +30,25 @@ export async function getMongoDb(): Promise<Db> {
       connectTimeoutMS: 30_000,
       serverSelectionTimeoutMS: 30_000,
     });
+    const generation=connectionGeneration;
+    pendingClient=candidate;
+    const assertCurrent=()=>{
+      if(generation!==connectionGeneration)throw new AppError('Database connection was closed before becoming ready.',503,'DATABASE_UNAVAILABLE');
+    };
     connecting = candidate.connect()
       .then(async () => {
+        assertCurrent();
         const db = candidate.db(config.mongodbDbName);
-        await db.command({ ping: 1 });
+        await db.command({ ping: 1, maxTimeMS:2_000 },{timeoutMS:2_000});
+        assertCurrent();
         client = candidate;
+        pendingClient=null;
         return db;
       })
       .catch(async (err: unknown) => {
         await candidate.close().catch(() => undefined);
-        connecting = null;
+        // A stale attempt cannot clear the newer generation's shared promise.
+        if(generation===connectionGeneration){connecting = null;pendingClient=null;}
         const detail = err instanceof Error ? err.message : String(err);
         throw new AppError(`Database is unavailable: ${detail}`, 503, 'DATABASE_UNAVAILABLE');
       });
@@ -57,8 +68,19 @@ export async function getMongoClient(): Promise<MongoClient> {
  */
 export async function assertTransactionalTopology(candidateClient?: MongoClient): Promise<void> {
   const mongoClient = candidateClient ?? (await getMongoClient());
-  const adminDb = mongoClient.db('admin');
-  const hello = await adminDb.command({ hello: 1 }).catch(() => adminDb.command({ isMaster: 1 }));
+  await assertDatabaseTransactionalTopology(mongoClient.db('admin'));
+}
+
+/** Necessary topology prerequisite only, not proof of transaction permissions or commit health. */
+export async function assertDatabaseTransactionalTopology(database: Db): Promise<void> {
+  let hello;
+  try { hello=await database.command({hello:1},{timeoutMS:2_000}); }
+  catch(error:any) {
+    // Only older servers lacking hello get the legacy handshake. Permission,
+    // timeout and network failures must not be retried as another command.
+    if(error?.code!==59&&error?.codeName!=='CommandNotFound')throw error;
+    hello=await database.command({isMaster:1},{timeoutMS:2_000});
+  }
   const isReplSet = Boolean(hello.setName);
   const isMongos = hello.msg === 'isdbgrid';
   if (!isReplSet && !isMongos) {
@@ -71,17 +93,20 @@ export async function assertTransactionalTopology(candidateClient?: MongoClient)
 }
 
 export async function closeMongo(force = true): Promise<void> {
-  const current = client;
+  const current = client, pending=pendingClient;
+  connectionGeneration++;
   client = null;
+  pendingClient=null;
   connecting = null;
-  await current?.close(force);
+  // Close pending handshakes too; their late continuations cannot republish.
+  await Promise.all([...new Set([current,pending].filter((value):value is MongoClient=>value!==null))].map(value=>value.close(force)));
 }
 
 export async function isMongoHealthy(): Promise<boolean> {
   if (!isMongoConfigured) return false;
   try {
     const db = await getMongoDb();
-    await db.command({ ping: 1, maxTimeMS: 2_000 });
+    await db.command({ ping: 1, maxTimeMS: 2_000 },{timeoutMS:2_000});
     return true;
   } catch {
     return false;

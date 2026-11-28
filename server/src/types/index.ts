@@ -1,5 +1,6 @@
 import { User } from '@supabase/supabase-js';
 import { Request } from 'express';
+import type { EditorRenderSnapshot } from '../shared/editorRenderSnapshot.js';
 import type { CaptionPresetId, CaptionPresetOverrides, WordCustomStyle } from '../shared/captionPresets.js';
 
 // ── Canonical Video Status State Machine ──────────────────────────
@@ -36,7 +37,42 @@ export const ACTIVE_PROCESSING_STATUSES: readonly VideoStatus[] = [
   'generating',
 ] as const;
 
+export type SelectionOutcomeState =
+  | 'source_processing'
+  | 'selection_pending'
+  | 'completed_empty'
+  | 'completed'
+  | 'failed'
+  | 'review_required'
+  | 'unavailable'
+  | 'unknown';
+
+export interface SelectionOutcomeStatus {
+  state: SelectionOutcomeState;
+  savedCount?: number;
+  code?: string | null;
+  message?: string | null;
+}
+
+export interface SelectionCompletionReceipt {
+  version: 1;
+  outcome: 'completed' | 'completed_empty';
+  saved_count: number;
+  suggested_count: number;
+  fence: string;
+  selection_job_id: string | null;
+  processing_attempt_id: string | null;
+  processing_run_token: string | null;
+  context: string;
+  source_receipt: import('../shared/selectionSourceReceipt.js').SelectionSourceReceipt | null;
+  completed_at: Date;
+}
+
 export interface ProjectRecord {
+  error_code?: string | null;
+  selection_completion_receipt?: SelectionCompletionReceipt | null;
+  selection_outcome_status?: SelectionOutcomeStatus;
+  retention_policy?: import('../shared/projectRetention.js').ProjectRetentionPolicy | null;
   id: string;
   user_id: string;
   title: string;
@@ -137,6 +173,9 @@ export interface TranscriptWord {
 }
 
 export interface TranscriptSegment {
+  avg_logprob?: number;
+  no_speech_prob?: number;
+  compression_ratio?: number;
   start: number;
   end: number;
   text: string;
@@ -144,6 +183,10 @@ export interface TranscriptSegment {
 }
 
 export interface TranscriptRecord {
+  source_binding?: import('../shared/transcriptSourceBinding.js').TranscriptSourceBinding;
+  quality_assessment?: import('../services/transcription/transcriptQuality.js').TranscriptQualityAssessment;
+  transcription_provenance?: import('../services/transcription/types.js').NormalizedTranscriptionResult['provenance'];
+  transcription_usage?: import('../services/transcription/types.js').NormalizedTranscriptionResult['usage'];
   id: string;
   project_id: string;
   user_id: string;
@@ -151,6 +194,9 @@ export interface TranscriptRecord {
   language: string;
   duration_seconds: number | null;
   segments: TranscriptSegment[];
+  /** Original provider units retained when new selection units were derived. */
+  provider_segments?: import('../services/transcription/types.js').NormalizedTranscriptSegment[];
+  selection_segmentation?: {version: number; method: string; provider_segment_indexes: number[]};
   words?: TranscriptWord[];
   /**
    * Measured A/V start-PTS delta of the source container (audio stream start_time minus
@@ -323,6 +369,8 @@ export type ContentGenre =
   | 'motivation'
   | 'business_finance'
   | 'gaming'
+  | 'watch_party'
+  | 'streaming'
   | 'sports'
   | 'news_politics'
   | 'comedy_entertainment'
@@ -342,24 +390,31 @@ export type GenreSelectionMode = 'manual' | 'suggested' | 'auto';
 
 export interface GenreSuggestion {
   genre: ContentGenre;
-  confidence: number; // 0.0 to 1.0
+  confidence: number; // Heuristic support score, NOT calibrated accuracy. Zero when abstaining.
+  evidence?: {version: 1; method: 'local-heuristic' | 'source-bound-semantic'; status: 'abstained' | 'suggested'; confidenceIsProbability: false; candidateGenre: ContentGenre | null; margin: number; matchedKeywords: Partial<Record<ContentGenre, string[]>>};
+  semanticEvidence?: {model:string;sourceSha256:string;sampleCount:number;scope:'sampled-source';status:'review-required'|'suggested';limitations:string[]};
   reasons: string[];
   metrics: {
-    wpm: number;
-    ocrDensity: number;
-    faceCount: number;
-    sceneCutRatePerMin: number;
-    silenceRatio: number;
+    wpm: number | null;
+    ocrDensity: number | null;
+    faceCount: number | null;
+    sceneCutRatePerMin: number | null;
+    silenceRatio: number | null;
   };
 }
 
 export interface ClipPreferences {
+  layoutPolicy?: {defaultLayout:'auto'|'fit'|'fill';allowed:Array<'fit'|'fill'|'split'>};
+  framingDefaults?: {version:1;layout:'auto';autoReframe:boolean};
+  /** Spoken source language, not translation target. Omit/auto to detect. */
+  sourceLanguage?: string;
   genre: ContentGenre;
   genreSelectionMode: GenreSelectionMode;
   suggestedGenre?: ContentGenre;
   genreConfidence?: number;
   contentGoal: ContentGoal;
-  preferredDurations: 'auto' | '15-30' | '30-60' | '60-90';
+  preferredDurations: import('../shared/clipDurationPreferences.js').ClipDurationPreference;
+  autoHookTitle?: boolean;
   aspectRatio: ClipAspectRatio;
   topicKeywords?: string[];
   customInstructions?: string;
@@ -479,7 +534,7 @@ export interface AIClipAnalysisResponse {
 // ── Phase 11: Clip Rendering Engine Types ─────────────────────────
 
 export type ClipAspectRatio = '9:16' | '1:1' | '16:9';
-export type ClipCropMode = 'center' | 'manual';
+export type ClipCropMode = 'center' | 'manual' | 'smart' | 'fit';
 export type ClipRenderStatus = 'draft' | 'queued' | 'rendering' | 'uploading' | 'ready' | 'failed';
 export type RenderJobStatus = 'queued' | 'processing' | 'uploading' | 'completed' | 'failed';
 export type RenderJobStage =
@@ -493,6 +548,12 @@ export type RenderJobStage =
   | 'failed';
 
 export interface RenderJobRecord {
+  /** V1 admission pins the job to these saved inputs. Legacy rows omit it. */
+  admission_version?: number | null;
+  render_version?: number;
+  editor_version?: number;
+  editor_project_snapshot?: EditorRenderSnapshot | null;
+  prelease_failures?: number | null;
   id: string;
   clip_id: string;
   user_id: string;
@@ -513,6 +574,8 @@ export interface RenderJobRecord {
 }
 
 export interface ClipRecord {
+  auto_hook_title_enabled?: boolean;
+  auto_hook_title_text?: string | null;
   id: string;
   project_id: string;
   candidate_id?: string | null;
@@ -547,6 +610,16 @@ export interface ClipRecord {
   editor_version?: number;
   render_version?: number;
   rendered_editor_version?: number | null;
+  /** Export tier requested by the user ('720p' | '1080p' | '1440p' | '2160p'); absent means 1080p. */
+  render_resolution?: string | null;
+  render_resolution_requested?: string | null;
+  render_resolution_effective?: string | null;
+  render_output_width?: number | null;
+  render_output_height?: number | null;
+  render_source_width?: number | null;
+  render_source_height?: number | null;
+  render_resolution_note?: string | null;
+  render_upscale_factor?: number | null;
   /** Editor-project updated_at captured at render start; a later project save marks the rendered download stale. */
   rendered_editor_saved_at?: string | null;
   reframe_mode?: 'smart' | 'fallback_center' | 'manual';
@@ -570,6 +643,21 @@ export type { CaptionPresetId, CaptionPresetOverrides, WordCustomStyle } from '.
 
 /** Legacy styles plus the preset-gallery styles (see shared/captionPresets.ts). */
 export type CaptionStyle =
+  | 'word_cut'
+  | 'retro_3d'
+  | 'crossline'
+  | 'with_backdrop'
+  | 'glide'
+  | 'chip_background'
+  | 'vireo_prism_stamp'
+  | 'vireo_echo_slide'
+  | 'vireo_comic_punch'
+  | 'vireo_comic_default'
+  | 'vireo_comic_red_green'
+  | 'vireo_comic_violet_white'
+  | 'soft_cut'
+  | 'soft_build'
+  | 'typewriter'
   | 'clean'
   | 'bold'
   | 'minimal'
@@ -605,6 +693,9 @@ export type CropMode = 'center' | 'manual' | 'smart' | 'fit' | 'fit_blur';
 export type ReframeLayoutMode = 'track' | 'split' | 'screencast' | 'blur';
 
 export interface CropConfig {
+  effective_genre?:import('../shared/effectiveClipGenre.js').EffectiveClipGenre;
+  automaticLayoutCandidate?: 'review-v1';
+  layoutPolicy?: {defaultLayout:'auto'|'fit'|'fill';allowed:Array<'fit'|'fill'|'split'>};
   mode?: CropMode;
   layout_mode?: ReframeLayoutMode;
   /** Zoom factor for the crop window (1 = no zoom, >1 zoomed into the focus point). */
@@ -617,7 +708,9 @@ export interface CropConfig {
    * always wins. 'legacy_unknown' (or absent) marks records written before
    * provenance tracking; those keep their historical authoritative behavior.
    */
-  layout_mode_source?: 'genre_recommendation' | 'user' | 'legacy_unknown';
+  layout_mode_source?: 'genre_recommendation' | 'user' | 'legacy_unknown' | 'auto';
+  /** Creation-resolved center intent: set when the cropMode that reached the repository was center (HTTP callers never default to center; the service signature does default an omitted cropMode to center, but a service call without a creation intent is refused before any clip is written). Records the request, not the resolved mode; project layout policy can still set crop_config.mode to fit_blur or manual. Absent on legacy rows and on smart/fit creates. */
+  framing_request?: 'explicit_center';
   focusX?: number; // 0 to 1, default 0.5 (center)
   focusY?: number; // 0 to 1, default 0.5 (center)
   smart?: {
@@ -628,6 +721,8 @@ export interface CropConfig {
     speaker1X?: number;
     speaker2X?: number;
     dividerColor?: string;
+    fit?: 'cover' | 'contain';
+    dividerX?: number;
   };
   screencast?: {
     mode?: 'split_stacked' | 'circular_inset' | 'rounded_card_inset';
@@ -663,6 +758,15 @@ export interface OverlayConfig {
 }
 
 export const SAFE_FONT_FAMILIES = [
+  'Poppins',
+  'Lemon',
+  'Cal Sans',
+  'Bungee',
+  'Bangers',
+  'Komika Axis',
+  'Figtree',
+  'JetBrains Mono',
+  'League Spartan',
   'Montserrat',
   'Inter',
   'Arial',
@@ -733,6 +837,8 @@ export interface CaptionConfig {
 }
 
 export interface TimedCaptionToken {
+  /** Original clip-local display constituent spans, not newly aligned words. */
+  originalTimedParts?: Array<{text:string;start:number;end:number}>;
   text: string;
   word?: string;
   start: number; // local to clip (seconds)
@@ -750,11 +856,13 @@ export interface TimedCaptionCue {
   tokens?: TimedCaptionToken[];
   position_x?: number;
   position_y?: number;
+  position_anchor?: 'center' | 'bottom';
   presetOverride?: CaptionPresetId;
   styleOverrides?: CaptionPresetOverrides;
 }
 
 export interface ClipEditorUpdateDTO {
+  editorProjectRevision?:{id:string;version:number};
   trimStartOffset?: number;
   trimEndOffset?: number;
   aspectRatio?: ClipAspectRatio;
@@ -786,6 +894,8 @@ export interface QuickClipMusicConfig {
 // ── Phase 13: Smart Auto-Reframe + Face Tracking ─────────────────
 
 export interface NormalizedFaceDetection {
+  /** Missing on legacy payloads; unknown identity, not a failed detection. */
+  face_evidence?: import('../shared/faceEvidence.js').FaceEvidence;
   x: number;
   y: number;
   width: number;
@@ -798,9 +908,17 @@ export interface NormalizedFaceDetection {
   mouth_score?: number;
 }
 
+export interface NormalizedPersonRegion {
+  x: number; y: number; width: number; height: number; confidence: number;
+}
+
 export interface ReframeSample {
   time: number;
   faces: NormalizedFaceDetection[];
+  /** Experimental measured boxes. Absence is not evidence of no person. */
+  persons?: NormalizedPersonRegion[];
+  /** Experimental non-person detections constrain crops; classes do not prove importance. */
+  objects?: Array<NormalizedPersonRegion & {class_id:number}>;
 }
 
 export interface ReframeKeyframe {
@@ -976,6 +1094,7 @@ export interface PublishPayload {
 }
 
 export interface PublishedPostRecord {
+  media_selection?:import('../shared/publishMediaSelection.js').PublishMediaSelection;
   id: string;
   user_id: string;
   project_id: string;
@@ -1006,6 +1125,10 @@ export interface PublishedPostRecord {
 export type PublishJobStatus = 'scheduled' | 'publishing' | 'completed' | 'failed' | 'cancelled';
 
 export interface PublishJobRecord {
+  provider_attempt_started_at?: Date;
+  provider_pending_id?: string;
+  provider_pending_started_at?: Date;
+  provider_pending_metadata?: Record<string,any>;
   id: string;
   user_id: string;
   published_post_id: string;
@@ -1448,6 +1571,7 @@ export interface MultimodalTimelineSegment {
 }
 
 export interface MultimodalTimeline {
+  signal_evidence?:import('../shared/multimodalSignalEvidence.js').MultimodalSignalEvidence;
   project_id: string;
   duration_seconds: number;
   scene_cuts: VideoSceneCut[];
@@ -1456,6 +1580,7 @@ export interface MultimodalTimeline {
   segments: MultimodalTimelineSegment[];
   keyframes: VideoKeyframe[];
   summary_metadata: {
+    ocr_execution?:import('../services/multimodal/ocrFeatureService.js').OcrExecution;
     total_scene_cuts: number;
     average_visual_activity: number;
     silence_ratio: number;
@@ -1465,21 +1590,30 @@ export interface MultimodalTimeline {
 }
 
 export interface PlatformFitDetail {
+  /** Legacy candidate inclusion hint, not technical eligibility or a reach forecast. */
   suitable: boolean;
+  score_basis?: 'editorial-heuristic';
+  publishing_eligibility?: 'unverified';
+  duration_check?: {
+    status: 'within-checked-range' | 'outside-checked-range' | 'account-or-route-dependent' | 'unknown';
+    checked_at: string;
+    source_url: string;
+  };
   score: number;
   recommended_ratio: ClipAspectRatio;
   reason: string;
 }
 
 export interface VireoClipScoreExplanation {
+  signal_evidence?:import('../shared/multimodalSignalEvidence.js').MultimodalSignalEvidence;
   overall_score: number; // 0–100
   // LLM-derived dimensions: null when the model did not return a subscore
   // (weight is redistributed across the scored dimensions — no fabricated defaults).
   hook_score: number | null;
   standalone_score: number | null;
   insight_score: number | null;
-  visual_activity_score: number; // 0–100
-  audio_energy_score: number; // 0–100
+  visual_activity_score: number | null; // omitted when unmeasured
+  audio_energy_score: number | null; // omitted when unmeasured
   platform_fit_score: number; // 0–100
   reasons: string[];
   platform_suitability: Record<OutputPlatform, PlatformFitDetail>;
@@ -1780,6 +1914,23 @@ export const EDITOR_PROJECT_STATUSES: readonly EditorProjectStatus[] = [
   'failed',
 ] as const;
 
+export interface EditorSubjectTracker {
+  enabled: boolean;
+  /** 'scene' = this timeline item only; 'clip' = applied to every video item. */
+  scope: 'scene' | 'clip';
+  ref_time: number;
+  box: { x: number; y: number; w: number; h: number };
+  source_width: number;
+  source_height: number;
+  /** Tracked subject centre per sampled time (normalised 0-1). */
+  keyframes: Array<{ time: number; centerX: number; centerY: number }>;
+  /** Measured source-clock range. No hold beyond these samples. */
+  tracked_from?: number;
+  tracked_to?: number;
+  lost_before?: number | null;
+  lost_after?: number | null;
+}
+
 export interface EditorCanvasConfig {
   width: number;
   height: number;
@@ -1788,6 +1939,14 @@ export interface EditorCanvasConfig {
   duration: number;
   background_color: string;
   background_mode: 'color' | 'blur_source' | 'transparent';
+  /** Background panel: inset of the video from the canvas edges, percent of width (0-20). */
+  background_spacing?: number;
+  /** Background panel: rounded corner radius of the video in output px (0-120). */
+  background_corner_radius?: number;
+  /** Set only when the user explicitly picks in the Background panel. Fit defaults to blur unless this is 'color' (black included). */
+  background_user_choice?: 'blur' | 'color';
+  /** Fit shape in a 9:16 canvas: '4:3' band (default for new Fit) or 'full' frame. Overrides item.crop.band project-wide when set. */
+  fit_band?: '4:3' | 'full';
 }
 
 export interface EditorTransform {
@@ -1989,6 +2148,12 @@ export interface EditorTextConfig {
   animation_duration?: number;
   /** Marks the auto-generated opening hook/headline text item. */
   auto_headline?: boolean;
+  /** Explicit hook display choice; absent means preserve the legacy/manual edit. */
+  hook_display_mode?: 'hook_only' | 'hook_captions';
+  hook_intro_seconds?: number;
+  /** Caption-catalogue styling link without changing explicit subtitle visibility. */
+  hook_style_linked?: boolean;
+  hook_caption_preset?: import('../shared/captionPresets.js').RenderableCaptionPresetId;
 }
 
 export interface EditorCaptionItem {
@@ -2047,6 +2212,9 @@ export interface EditorAudioConfig {
 }
 
 export interface EditorTrackItem {
+  manual_source_crop?: import('../shared/manualVideoPlacement.js').ManualSourceCrop;
+  manual_placement?: import('../shared/manualVideoPlacement.js').ManualVideoPlacement;
+  automatic_framing?: {enabled:boolean;freeze_source_time?:number};
   id: string;
   track_id: string;
   type: EditorTrackType;
@@ -2058,8 +2226,22 @@ export interface EditorTrackItem {
   source_start: number; // seconds in source video
   source_end: number; // seconds in source video
   transform: EditorTransform;
+  /** Persisted framing choice shared by editor preview and export. */
+  layout_mode?: ReframeLayoutMode;
+  crop_config?: CropConfig;
+  /** Manual subject tracker (Tracker control). Times are source-file seconds. */
+  tracker?: EditorSubjectTracker;
+  /** User-accepted auto-plan context window for this scene (see shared/framingWindow.ts). Pro render path only. */
+  framing_window?: import('../shared/framingWindow.js').FramingWindow;
+  /** Multi-panel scene layout (Three/Four/ScreenShare/Gameplay): per-panel source crops. Target rects live in shared/panelLayouts. */
+  scene_layout_overrides?: import('../shared/sceneLayoutOverrides.js').SceneLayoutOverride[];
+  panels?: { layout: 'split2' | 'three' | 'four' | 'screenshare' | 'gameplay' | 'watch_party' | 'streaming' | 'game_screen_first'; slots: Array<{ focusX: number; focusY: number; scale: number; sourceRect?: { x: number; y: number; w: number; h: number }; set?: boolean; auto?: 'track' }> };
   crop?: {
     mode: 'fit' | 'fill' | 'custom' | 'blur';
+    /** Fit/Blur shape in a 9:16 canvas: '4:3' band or 'full' frame (legacy when absent). */
+    band?: '4:3' | 'full';
+    /** What the user picked in the layout selector: Fit may be stored as mode 'blur' (blurred backdrop default), so remember the label. Dropped by any other crop writer. */
+    choice?: 'fit' | 'blur';
     focusX?: number;
     focusY?: number;
     /** Zoom factor for the crop window (1 = fill frame, >1 zoomed in). */
@@ -2095,6 +2277,8 @@ export interface EditorTrackItem {
 }
 
 export interface EditorTrack {
+  /** On-demand sparse caption accents. Changed caption text/timing suppresses them. */
+  caption_emoji?: {version:1;sourceSignature:string};
   id: string;
   type: EditorTrackType;
   name: string;
@@ -2144,6 +2328,7 @@ export const EDITOR_RESOURCE_LIMITS = {
 } as const;
 
 export const SAFE_EDITOR_FONTS = [
+  'Bangers',
   'Arial',
   'Inter',
   'Roboto',
@@ -3901,6 +4086,8 @@ export interface AutopilotRunRecord {
   settings: AutopilotSettings;
   steps: AutopilotStepResult[];
   producer_plan_id?: string;
+  automatic_continuation?: {version:1;stage:'PREPARING'|'PRODUCER_RENDER_WAIT'|'HOOK_RENDER_WAIT'|'HOOK_RENDER_READY'};
+  automatic_hook_render?: any;
   hook_session_id?: string;
   selected_hook_candidate_id?: string;
   hook_selection_rationale?: string;

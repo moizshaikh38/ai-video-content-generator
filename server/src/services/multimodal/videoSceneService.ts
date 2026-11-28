@@ -1,3 +1,5 @@
+import {multimodalKeyframeTimes} from '../../shared/multimodalKeyframeTimes.js';
+import type {SignalExecutionReceipt} from '../../shared/multimodalSignalEvidence.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -51,8 +53,10 @@ export class VideoSceneService {
   public static async detectSceneCuts(
     videoPath: string,
     threshold = 0.25,
-    timeoutMs?: number
+    timeoutMs?: number,
+    evidenceOut?:{receipt?:SignalExecutionReceipt}
   ): Promise<VideoSceneCut[]> {
+    if(evidenceOut)evidenceOut.receipt={status:'unavailable',method:'ffmpeg-scene-cut',scope:'whole-source'};
     if (!fs.existsSync(videoPath)) {
       throw new Error(`Video file not found for scene cut detection: ${videoPath}`);
     }
@@ -77,12 +81,13 @@ export class VideoSceneService {
         maxBuffer: 20 * 1024 * 1024,
       });
 
+      if(evidenceOut)evidenceOut.receipt={status:'completed',method:'ffmpeg-scene-cut',scope:'whole-source'};
       return this.parseSceneCutOutput(stderr);
     } catch (err: any) {
       // In FFmpeg, output may still be in err.stderr if non-zero exit or normal stderr logging
       if (err.stderr) {
         const cuts = this.parseSceneCutOutput(err.stderr);
-        if (cuts.length > 0) return cuts;
+        if (cuts.length > 0){if(evidenceOut)evidenceOut.receipt={status:'partial',method:'ffmpeg-scene-cut',scope:'whole-source'};return cuts;}
       }
       logger.warn(`[VideoSceneService] FFmpeg scene detection returned warning: ${err.message}`);
       return [];
@@ -158,25 +163,8 @@ export class VideoSceneService {
     // Resolve canonical path to prevent symlink resolution issues on macOS /tmp -> /private/tmp
     const tempDir = fs.realpathSync(rawTempDir);
 
-    // Determine target sample timestamps
-    let sampleTimes: number[] = [];
-    if (timestamps && timestamps.length > 0) {
-      sampleTimes = [...timestamps].filter((t) => t >= 0 && t <= videoDuration);
-    }
-
-    // If too few scene cuts or not provided, sample evenly across duration
-    if (sampleTimes.length === 0) {
-      const step = Math.max(1, videoDuration / Math.min(maxKeyframes, 12));
-      for (let t = 0.5; t < videoDuration; t += step) {
-        sampleTimes.push(Math.round(t * 100) / 100);
-      }
-    }
-
-    // Cap to maxKeyframes
-    if (sampleTimes.length > maxKeyframes) {
-      const stride = Math.ceil(sampleTimes.length / maxKeyframes);
-      sampleTimes = sampleTimes.filter((_, idx) => idx % stride === 0).slice(0, maxKeyframes);
-    }
+    // Retain bounded head-to-tail sampling even when scene cuts exist.
+    const sampleTimes=multimodalKeyframeTimes(videoDuration,maxKeyframes,timestamps);
 
     const keyframes: VideoKeyframe[] = [];
 

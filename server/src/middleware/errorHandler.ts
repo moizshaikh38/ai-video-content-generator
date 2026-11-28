@@ -1,3 +1,4 @@
+import {workLifecycle} from '../services/queue/workLifecycle.js';
 import { Request, Response, NextFunction } from 'express';
 import { AppError, AuthenticatedRequest } from '../types/index.js';
 import { logger } from '../utils/logger.js';
@@ -25,18 +26,27 @@ export const errorHandler = (
 
   if (err instanceof AppError) {
     statusCode = err.statusCode;
-    code = err.code;
-    message = err.message;
+    // An application wrapper may contain a database or provider diagnostic.
+    // Explicit client errors are safe to show; server failures are not.
+    code = statusCode >= 500 ? 'INTERNAL_ERROR' : err.code;
+    message = statusCode >= 500 ? 'Internal server error' : err.message;
   } else {
     if ('statusCode' in err && typeof (err as any).statusCode === 'number') {
       statusCode = (err as any).statusCode;
     } else if ('status' in err && typeof (err as any).status === 'number') {
       statusCode = (err as any).status;
     }
-    if ('code' in err && typeof (err as any).code === 'string') {
-      code = (err as any).code;
+    // Driver/filesystem/network errors often carry a code and sensitive message.
+    // A code is not permission to expose an unexpected server failure.
+    if (statusCode >= 500) {
+      code = 'INTERNAL_ERROR';
+      message = 'Internal server error';
+    } else {
+      if ('code' in err && typeof (err as any).code === 'string') {
+        code = (err as any).code;
+      }
+      message = err.message;
     }
-    message = statusCode === 500 && !('code' in err) ? 'Internal server error' : err.message;
   }
 
   // Log error internally with full context (never leaked to client)
@@ -87,6 +97,8 @@ export const asyncHandler = (
   fn: (req: AuthenticatedRequest, res: Response, next: NextFunction) => Promise<void>
 ) => {
   return (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
-    Promise.resolve(fn(req, res, next)).catch(next);
+    const probe=req.method==='GET'&&['/health','/ready','/api/health','/api/ready'].includes(req.originalUrl.split('?')[0]);
+    if(probe){Promise.resolve().then(()=>fn(req,res,next)).catch(next);return;}
+    void workLifecycle.run('http-handler',()=>fn(req,res,next)).catch(next);
   };
 };

@@ -1,3 +1,8 @@
+import {headObject} from '../services/objectStorageService.js';
+import {multimodalKnownSourceContradiction} from '../shared/multimodalTranscriptSource.js';
+import {assertTranscriptReusable} from '../services/transcriptSourceBindingService.js';
+import {multimodalSourceKey} from '../shared/multimodalSourceKey.js';
+import {unverifiedMultimodalSignals} from '../shared/multimodalSignalEvidence.js';
 import { Response } from 'express';
 import { AuthenticatedRequest, AppError, isValidUUID } from '../types/index.js';
 import { dataRepository } from '../db/repositories/dataRepository.js';
@@ -26,7 +31,7 @@ export async function findProjectMoments(req: AuthenticatedRequest, res: Respons
   // 1. Verify project ownership
   const { data: project, error: projErr } = await dataRepository
     .from('projects')
-    .select('id, user_id, title')
+    .select('id, user_id, title, source_url, storage_path')
     .eq('id', projectId)
     .eq('user_id', userId)
     .maybeSingle();
@@ -36,7 +41,7 @@ export async function findProjectMoments(req: AuthenticatedRequest, res: Respons
   }
 
   // 2. Load existing multimodal analysis
-  let analysis = await MultimodalTimelineService.getAnalysis(projectId, userId);
+  let analysis = await MultimodalTimelineService.getFreshAnalysis(projectId, userId);
 
   // If no persistent multimodal analysis yet, build an on-the-fly timeline from transcript segments
   if (!analysis) {
@@ -51,6 +56,15 @@ export async function findProjectMoments(req: AuthenticatedRequest, res: Respons
       throw new AppError('Transcript not available for this project.', 404, 'TRANSCRIPT_NOT_FOUND');
     }
 
+    const sourceKey=multimodalSourceKey(project);
+    if(!sourceKey)throw new AppError('Current source cannot be verified before searching this transcript.',409,'TRANSCRIPT_SOURCE_REVIEW_REQUIRED');
+    await assertTranscriptReusable(transcript,sourceKey);
+    const stored=await MultimodalTimelineService.getAnalysis(projectId,userId);
+    if(stored?.metadata?.source_receipt){
+      const head=await headObject('source',sourceKey);
+      if(multimodalKnownSourceContradiction(transcript,sourceKey,head,stored.metadata.source_receipt))throw new AppError('Current source evidence contradicts this transcript. Review the source and transcript before searching.',409,'TRANSCRIPT_SOURCE_REVIEW_REQUIRED');
+    }
+
     const rawSegments = transcript.segments || [];
     const segments = rawSegments.map((s: any) => ({
       start: Number(s.start) || 0,
@@ -61,7 +75,9 @@ export async function findProjectMoments(req: AuthenticatedRequest, res: Respons
 
     const duration = Number(transcript.duration_seconds || 60);
 
+    const notRun=unverifiedMultimodalSignals();for(const key of Object.keys(notRun) as Array<keyof typeof notRun>)notRun[key]={status:'not-run',method:'transcript-only-fallback'};
     const fallbackTimeline = MultimodalTimelineService.fuseTimeline({
+      signalEvidence:notRun,
       projectId,
       durationSeconds: duration,
       segments,
@@ -119,8 +135,10 @@ export async function getProjectMultimodalTimeline(
     throw new AppError('Invalid project ID.', 400, 'INVALID_PROJECT_ID');
   }
 
-  const analysis = await MultimodalTimelineService.getAnalysis(projectId, userId);
+  const analysis = await MultimodalTimelineService.getFreshAnalysis(projectId, userId);
   if (!analysis) {
+    const stored=await MultimodalTimelineService.getAnalysis(projectId,userId);
+    if(stored)throw new AppError('Stored analysis cannot be verified against the current source and transcript. Check source access or run analysis again.',409,'MULTIMODAL_ANALYSIS_UNVERIFIED');
     throw new AppError('Multimodal analysis not found for this project.', 404, 'NOT_FOUND');
   }
 

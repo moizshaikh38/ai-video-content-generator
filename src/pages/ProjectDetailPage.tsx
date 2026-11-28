@@ -1,5 +1,7 @@
-import React, { useEffect, useState, useRef } from 'react';
-import { useParams, Link } from 'react-router-dom';
+import {ProcessingFailureDetails} from '../components/ProcessingFailureDetails';
+import { projectTranscriptReviewRequired } from '../lib/clippingRecovery';
+import React, { useEffect, useLayoutEffect, useState, useRef } from 'react';
+import { useParams, useSearchParams, Link } from 'react-router-dom';
 import { BTN_PILL_BRAND_SOFT } from '../lib/buttonStyles';
 import {
   AlertCircle,
@@ -100,6 +102,8 @@ const TABS: TabConfig[] = [
 
 export const ProjectDetailPage: React.FC = () => {
   const { id } = useParams<{ id: string }>();
+  const [searchParams] = useSearchParams();
+  const reviewOnly = searchParams.get('review') === 'transcript';
   const { creatorProfile } = useAuth();
   const [project, setProject] = useState<Project | undefined>(() =>
     id ? projectService.getProject(id) : undefined
@@ -113,6 +117,8 @@ export const ProjectDetailPage: React.FC = () => {
   const [isGenerating, setIsGenerating] = useState(false);
   const [generatingPlatform, setGeneratingPlatform] = useState<OutputPlatform | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [savedDataReadError, setSavedDataReadError] = useState<string | null>(null);
+  const [isReadingSavedData, setIsReadingSavedData] = useState(false);
   const [generationError, setGenerationError] = useState<string | null>(null);
   const [videoPreviewUrl, setVideoPreviewUrl] = useState<string | null>(null);
 
@@ -135,18 +141,50 @@ export const ProjectDetailPage: React.FC = () => {
 
   const hasTuningOverrides = Boolean(tuningTone || tuningLanguage || tuningInstructions || tuningCTA);
 
+  // A route transition must not let an earlier project's reads replace this one.
+  const activeProjectId = useRef(id);
+  const refreshSequence = useRef(0);
+  const hasAttemptedAutoStart = useRef(false);
+  const readOnlyReloadIds = useRef(new Set<string>());
+  useLayoutEffect(() => {
+    activeProjectId.current = id;
+    refreshSequence.current++;
+    const cached = id ? projectService.getProject(id) : undefined;
+    setProject(cached);
+    setOutputs(id ? projectService.getOutputs(id) : []);
+    setTranscript(null);
+    setVideoPreviewUrl(null);
+    setIsLoading(!cached);
+    setActionError(null);
+    setSavedDataReadError(null);
+    setIsReadingSavedData(false);
+    setGenerationError(null);
+    setIsRetrying(false);
+    setIsGenerating(false);
+    setGeneratingPlatform(null);
+    setQuotaError(null);
+    setIsQuotaModalOpen(false);
+    setShowTuning(false);
+    setTuningTone('');
+    setTuningLanguage('');
+    setTuningInstructions('');
+    setTuningCTA('');
+    setWorkspaceTab('clips');
+    return () => { activeProjectId.current = undefined; refreshSequence.current++; };
+  }, [id]);
+
   useEffect(() => {
     let active = true;
     setVideoPreviewUrl(null);
-    if (!project?.source_url) return;
+    if (!project?.source_url || project.id !== id) return;
     backendRequest<{ signedUrl: string }>(`/projects/${project.id}/source-preview-url`).then((data) => {
       if (active) setVideoPreviewUrl(data.signedUrl || null);
     }).catch(() => { if (active) setVideoPreviewUrl(null); });
     return () => { active = false; };
-  }, [project?.source_url]);
+  }, [id, project?.id, project?.source_url]);
 
   const handleGenerateContent = async (targetPlatform?: OutputPlatform) => {
-    if (!id) return;
+    if (!id || activeProjectId.current !== id) return;
     setIsGenerating(true);
     setGeneratingPlatform(targetPlatform || null);
     setGenerationError(null);
@@ -168,34 +206,61 @@ export const ProjectDetailPage: React.FC = () => {
       );
       await refreshData();
     } catch (err: any) {
-      setGenerationError(err.message || 'Failed to generate content. Please try again.');
+      if (activeProjectId.current === id) setGenerationError(err.message || 'Failed to generate content. Please try again.');
     } finally {
-      setIsGenerating(false);
-      setGeneratingPlatform(null);
+      if (activeProjectId.current === id) {
+        setIsGenerating(false);
+        setGeneratingPlatform(null);
+      }
     }
   };
 
   const refreshData = async () => {
-    if (!id) return;
-    const p = await projectService.fetchProject(id);
-    const o = projectService.getOutputs(id);
-    if (p) setProject(p);
-    setOutputs(o);
+    if (!id || activeProjectId.current !== id) return;
+    const sequence = ++refreshSequence.current;
+    const isCurrent = () => activeProjectId.current === id && refreshSequence.current === sequence;
+    let stage: 'project' | 'transcript' = 'project';
+    setIsReadingSavedData(true);
+    try {
+      const p = await projectService.fetchProject(id);
+      if (!isCurrent()) return;
+      const o = projectService.getOutputs(id);
+      setProject(p || undefined);
+      setOutputs(o);
 
-    // Only query transcript if project has reached a transcribed/completed milestone
-    const currentStatus = p?.video_status || p?.status;
-    if (currentStatus === 'transcribed' || currentStatus === 'completed' || currentStatus === 'complete' || currentStatus === 'generating') {
-      const t = await projectService.fetchTranscript(id);
-      if (t) setTranscript(t);
-
-      // Load current content outputs from the backend
-      const realOutputs = await projectService.fetchContentOutputs(id);
-      if (realOutputs) setOutputs(realOutputs);
-    } else {
-      setTranscript(null);
+      const currentStatus = p?.video_status || p?.status;
+      if (currentStatus === 'transcribed' || currentStatus === 'completed' || currentStatus === 'complete' || currentStatus === 'generating') {
+        stage = 'transcript';
+        const t = await projectService.fetchTranscript(id);
+        if (!isCurrent()) return;
+        setTranscript(t || null);
+        try {
+          const realOutputs = await projectService.fetchContentOutputs(id);
+          if (!isCurrent()) return;
+          if (realOutputs) setOutputs(realOutputs);
+        } catch {
+          if (!isCurrent()) return;
+          // Outputs stay at their cached/empty state.
+        }
+      } else if (p && projectTranscriptReviewRequired(p, reviewOnly)) {
+        stage = 'transcript';
+        const t = await projectService.fetchTranscript(id);
+        if (!isCurrent()) return;
+        setTranscript(t || null);
+      } else {
+        setTranscript(null);
+      }
+      if (isCurrent()) setSavedDataReadError(null);
+    } catch {
+      if (isCurrent()) setSavedDataReadError(stage === 'transcript'
+        ? 'The saved transcript could not be loaded. Try loading it again.'
+        : 'Project details could not be loaded. Try loading them again.');
+    } finally {
+      if (isCurrent()) {
+        setIsLoading(false);
+        setIsReadingSavedData(false);
+      }
     }
-
-    setIsLoading(false);
   };
 
   // Initial load & updates listener
@@ -208,17 +273,16 @@ export const ProjectDetailPage: React.FC = () => {
     return () => {
       window.removeEventListener('vireo_project_updated', handleUpdate);
     };
-  }, [id]);
-
-  const hasAttemptedAutoStart = useRef(false);
+  }, [id, reviewOnly]);
 
   // Auto-start processing once when newly uploaded
   useEffect(() => {
-    if (!project || !id || hasAttemptedAutoStart.current) return;
+    if (!project || !id || project.id !== id || hasAttemptedAutoStart.current || readOnlyReloadIds.current.has(id) || projectTranscriptReviewRequired(project, reviewOnly)) return;
     const currentStatus = project.video_status || project.status;
     if (currentStatus === 'uploaded' && project.source_url) {
       hasAttemptedAutoStart.current = true;
       projectService.startProcessing(id).catch((err: any) => {
+        if (activeProjectId.current !== id) return;
         if (err.status === 403 || err.error_code === 'QUOTA_EXCEEDED') {
           setQuotaError({
             remaining_minutes: err.remaining_minutes,
@@ -233,7 +297,7 @@ export const ProjectDetailPage: React.FC = () => {
         console.warn('Auto-start processing notice:', err.message);
       });
     }
-  }, [id, project?.video_status, project?.status, project?.source_url]);
+  }, [id, project?.video_status, project?.status, project?.source_url, project?.error_code, project?.transcript_quality_status, reviewOnly]);
 
   // Polling loop while processing or transcribing or generating
   useEffect(() => {
@@ -251,7 +315,7 @@ export const ProjectDetailPage: React.FC = () => {
   }, [id, project?.video_status, project?.status]);
 
   const handleRetryProcessing = async () => {
-    if (!id) return;
+    if (!id || activeProjectId.current !== id || project?.processing_run_token || projectTranscriptReviewRequired(project, reviewOnly)) return;
     setIsRetrying(true);
     setActionError(null);
     setQuotaError(null);
@@ -259,6 +323,7 @@ export const ProjectDetailPage: React.FC = () => {
       await projectService.startProcessing(id);
       await refreshData();
     } catch (err: any) {
+      if (activeProjectId.current !== id) return;
       if (err.status === 403 || err.error_code === 'QUOTA_EXCEEDED') {
         setQuotaError({
           remaining_minutes: err.remaining_minutes,
@@ -271,11 +336,24 @@ export const ProjectDetailPage: React.FC = () => {
         setActionError(err.message || 'Failed to start processing.');
       }
     } finally {
-      setIsRetrying(false);
+      if (activeProjectId.current === id) setIsRetrying(false);
     }
   };
 
-  if (isLoading) {
+  const savedDataReadNotice = savedDataReadError ? (
+    <div role="alert" className="rounded-xl bg-amber-500/10 p-4 space-y-3 text-sm text-amber-100">
+      <p>{savedDataReadError}</p>
+      <p className="text-xs text-zinc-300">Reloading reads saved data only. It does not restart processing.</p>
+      <Button variant="outline" size="sm" disabled={isReadingSavedData} onClick={() => {
+        if (!id || activeProjectId.current !== id) return;
+        // A read retry must never turn into a new transcription/processing attempt.
+        readOnlyReloadIds.current.add(id);
+        void refreshData();
+      }}>Retry loading</Button>
+    </div>
+  ) : null;
+
+  if (isLoading || (project && project.id !== id)) {
     return (
       <div className="pt-12">
         <LoadingState
@@ -289,7 +367,7 @@ export const ProjectDetailPage: React.FC = () => {
   if (!project) {
     return (
       <div className="py-20 text-center space-y-4">
-        <p className="text-muted-foreground text-sm">Project not found.</p>
+        {savedDataReadNotice || <p className="text-muted-foreground text-sm">Project not found.</p>}
         <Button variant="outline" size="sm" asChild>
           <Link to="/dashboard">Back to Studio</Link>
         </Button>
@@ -300,11 +378,14 @@ export const ProjectDetailPage: React.FC = () => {
   const isUrl = project.source_type === 'url';
   const statusVal = project.video_status || project.status;
   const isUploaded = statusVal === 'uploaded';
+  const transcriptNeedsReview = projectTranscriptReviewRequired(project, reviewOnly);
   const hasOutputs = outputs && outputs.length > 0;
 
 
   return (
     <div className="space-y-4">
+      {savedDataReadNotice}
+      {isReadingSavedData && savedDataReadError && <p role="status" className="text-sm text-zinc-400">Loading saved project data...</p>}
       {/* Back Link */}
       <Link
         to="/history"
@@ -395,20 +476,22 @@ export const ProjectDetailPage: React.FC = () => {
         </div>
       )}
 
-      {/* Failed State */}
-      {statusVal === 'failed' ? (
+      {/* Failed State: preserve flagged transcript visibility without clearing the quality gate. */}
+      {statusVal === 'failed' || transcriptNeedsReview ? (
         <div className="rounded-2xl p-8 text-center space-y-4 bg-rose-500/10">
           <div className="w-12 h-12 rounded-2xl bg-rose-500/15 text-rose-400 mx-auto flex items-center justify-center border border-rose-500/25">
             <RefreshCw className="size-6" />
           </div>
           <div>
-            <p className="font-bold text-lg text-white font-['Sora',sans-serif]">Video Processing Failed</p>
+            <p className="font-bold text-lg text-white font-['Sora',sans-serif]">{transcriptNeedsReview ? 'Transcript Needs Review' : 'Video Processing Failed'}</p>
             <p className="text-sm text-zinc-300 max-w-md mx-auto mt-1">
-              {actionError || 'The video processing or transcription failed. Please verify your video audio or try again.'}
+              {actionError || project.error_message || (transcriptNeedsReview ? 'Automatic captions are blocked by the transcript quality check. Check the source audio and language. Opening or copying this text does not approve it for export.' : 'The video processing or transcription failed. Please verify your video audio or try again.')}
             </p>
+            <ProcessingFailureDetails receipt={project.processing_failure} />
+            {project.processing_run_token&&<p className="mx-auto mt-3 max-w-md text-sm text-amber-200" role="status">Processing may still own running work. Retry and credit release are paused until its stop is verified. Reloading this page does not restart it.</p>}
           </div>
           <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
-            <Button
+            {!transcriptNeedsReview && !project.processing_run_token && <Button
               variant="primary"
               disabled={isRetrying}
               onClick={handleRetryProcessing}
@@ -425,11 +508,27 @@ export const ProjectDetailPage: React.FC = () => {
                   Retry Processing
                 </>
               )}
-            </Button>
+            </Button>}
             <Button variant="outline" asChild>
               <Link to="/dashboard">Try New Video</Link>
             </Button>
           </div>
+          {transcriptNeedsReview && <p className="text-sm text-amber-200" role="status">
+            Check the source audio and transcript below. Reading or copying text does not verify it.
+            No automatic retry will run. A new transcription requires a separate decision and credit estimate.
+          </p>}
+          {transcriptNeedsReview && (videoPreviewUrl ? (
+            <div className="text-left space-y-2">
+              <p className="text-sm text-zinc-300">Source audio and video for review</p>
+              <video controls preload="metadata" src={videoPreviewUrl} className="w-full max-h-80 rounded-xl bg-black" />
+            </div>
+          ) : <p className="text-sm text-zinc-400">Source playback is unavailable. Do not treat this transcript as verified without checking the original video.</p>)}
+          {transcriptNeedsReview && transcript && (
+            <div className="text-left" data-testid="flagged-transcript-readonly">
+              <p className="mb-3 text-sm text-amber-200">Unverified transcript. Reading or copying it does not clear the export block.</p>
+              <TranscriptSection transcript={transcript} />
+            </div>
+          )}
         </div>
       ) : (
         /* Video Uploaded / Processing / Transcribed State */
@@ -442,13 +541,13 @@ export const ProjectDetailPage: React.FC = () => {
                 <div className="space-y-1">
                   <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-violet-500/15 text-violet-300 text-xs font-semibold">
                     <Sparkles className="size-3 text-violet-400" />
-                    <span>Autonomous AI Processing</span>
+                    <span>{isUploaded ? 'Upload saved' : 'Autonomous AI Processing'}</span>
                   </div>
                   <h2 className="font-['Sora',sans-serif] text-xl sm:text-2xl font-bold text-white tracking-tight">
-                    Clipping & Analyzing Your Video
+                    {isUploaded ? 'Ready to process your video' : 'Clipping & Analyzing Your Video'}
                   </h2>
                   <p className="text-xs sm:text-sm text-zinc-400">
-                    Our AI is extracting dialogue, detecting viral hooks, and generating 9:16 vertical clips.
+                    {isUploaded ? 'Your upload is saved. Start processing when you are ready.' : 'Our AI is extracting dialogue, detecting viral hooks, and generating 9:16 vertical clips.'}
                   </p>
                 </div>
 
@@ -457,14 +556,14 @@ export const ProjectDetailPage: React.FC = () => {
                     <Clock className="size-4.5" />
                   </div>
                   <div className="text-left">
-                    <p className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">Estimated time</p>
-                    <p className="text-sm font-bold font-mono text-white leading-tight">~60–90 seconds</p>
+                    <p className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">Processing status</p>
+                    <p className="text-sm font-bold font-mono text-white leading-tight">{isUploaded ? 'Not started' : statusVal}</p>
                   </div>
                 </div>
               </div>
 
-              {/* Progress Bar */}
-              {(() => {
+              {/* Active processing stage indicator, not an idle-upload progress claim. */}
+              {!isUploaded && (() => {
                 const currentIdx = ['uploading', 'uploaded', 'queued', 'processing', 'transcribing', 'analyzing', 'generating', 'transcribed', 'complete', 'completed'].indexOf(statusVal);
                 const percent = Math.min(95, Math.max(15, Math.round((Math.max(1, currentIdx + 1) / 8) * 100)));
                 return (
@@ -531,11 +630,11 @@ export const ProjectDetailPage: React.FC = () => {
                     <Sparkles className="size-4" />
                   </div>
                   <p className="text-zinc-300 leading-relaxed">
-                    <strong className="text-white">Pro Tip:</strong> 85% of viewers watch short-form videos with sound muted. Our engine automatically adds kinetic word-pop captions to maximize retention.
+                    <strong className="text-white">Before sharing:</strong> Review captions against the source audio.
                   </p>
                 </div>
                 <span className="hidden md:inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-500/10 text-emerald-400 font-mono text-[11px] shrink-0 font-medium">
-                  ✓ Safe to close tab
+                  {isUploaded ? 'Not started' : 'Server-side processing'}
                 </span>
               </div>
 
@@ -574,7 +673,7 @@ export const ProjectDetailPage: React.FC = () => {
               {isUploaded && !isProcessing(statusVal) && (
                 <div className="flex items-center justify-between p-4 rounded-xl bg-white/[0.04]">
                   <div className="text-xs sm:text-sm text-zinc-300">
-                    <span className="font-semibold text-white">Ready to start processing:</span> Audio extraction, transcription, and AI content kits are queued.
+                    <span className="font-semibold text-white">Ready to start processing:</span> Start processing to request clips and captions.
                   </div>
                   <Button
                     size="sm"
@@ -918,7 +1017,7 @@ function TranscriptSection({ transcript }: { transcript: Transcript }) {
                 <Globe className="size-3 text-zinc-500" />
                 <span className="uppercase">{transcript.language || 'en'}</span>
               </span>
-              {transcript.duration_seconds !== null && (
+              {typeof transcript.duration_seconds === 'number' && Number.isFinite(transcript.duration_seconds) && transcript.duration_seconds >= 0 && (
                 <>
                   <span>•</span>
                   <span className="flex items-center gap-1">

@@ -5,8 +5,8 @@ import { AppError } from '../types/index.js';
  *
  * `terminal` kinds describe the video itself (private, removed, members-only, ...) and will
  * fail identically no matter which player client is used, so the caller must stop retrying.
- * Non-terminal kinds describe *our* extraction attempt (a blocked player client, a stale
- * signature, a bot challenge) and are worth retrying with a different client profile.
+ * Challenges and rate limits are also terminal for this operation. Non-terminal kinds
+ * describe recoverable extraction/format/network errors, not permission to evade a block.
  */
 export type YouTubeFailureKind =
   | 'private'
@@ -41,7 +41,7 @@ export interface YouTubeFailure {
   statusCode: number;
   /** AppError code surfaced to the client. */
   code: string;
-  /** True when retrying with another player client cannot possibly help. */
+  /** Stop this operation without trying another client (including challenge/throttle). */
   terminal: boolean;
   /** Cleaned yt-dlp reason line, kept for logs and for composing unknown-failure messages. */
   reason?: string;
@@ -448,17 +448,17 @@ function describe(
       };
     case 'bot_challenge':
       return {
-        message: 'YouTube is challenging our server as a suspected bot and refused to serve this video. Configure YOUTUBE_COOKIES on the server, or upload the file directly.',
+        message: 'YouTube refused this server request with a verification challenge. Import stopped without trying another player client.',
         statusCode: 429,
         code: 'YOUTUBE_BOT_CHALLENGE',
-        terminal: false,
+        terminal: true,
       };
     case 'rate_limited':
       return {
-        message: 'YouTube is rate-limiting our server right now. Wait a few minutes and try this import again.',
+        message: 'YouTube is rate-limiting this server request. Import stopped to avoid repeated blocked traffic.',
         statusCode: 429,
         code: 'YOUTUBE_RATE_LIMITED',
-        terminal: false,
+        terminal: true,
       };
     case 'format_unavailable':
       return {

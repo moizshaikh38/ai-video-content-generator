@@ -1,3 +1,5 @@
+import {cutUnion} from '../shared/producerRangeCuts.js';
+import { getCaptionFontSizeBounds } from '../shared/captionPresets.js';
 /**
  * PlanSafetyService — code-enforced limits on producer edit plan operations.
  *
@@ -74,13 +76,16 @@ function clampParam(
  * operations are dropped (treated as disabled downstream).
  *
  * @param operations plan operations as stored
+ * @param sourceStartSec absolute source origin for PUNCH_IN only, default0 for
+ *   existing zero-origin callers. This does not reinterpret other operations.
  * @param clipDurationSec usable clip span in seconds (end - start). When not
  *   a positive finite number, a generous fallback keeps range clamps loose
  *   while structural limits (counts, sizes, enums) still apply.
  */
 export function sanitizePlanOperations(
   operations: ProducerOperation[] | null | undefined,
-  clipDurationSec: number
+  clipDurationSec: number,
+  sourceStartSec = 0
 ): PlanSanitizeResult {
   const warnings: string[] = [];
   if (!Array.isArray(operations)) {
@@ -133,13 +138,15 @@ export function sanitizePlanOperations(
               warnings.push('REMOVE_RANGE range with non-finite bounds dropped');
               continue;
             }
-            const start = clampNum(cut.start, 0, duration);
-            const end = clampNum(cut.end, 0, duration);
+            const origin=isFiniteNumber(sourceStartSec)&&sourceStartSec>=0?sourceStartSec:0;
+            const start = clampNum(cut.start, origin, origin+duration);
+            const end = clampNum(cut.end, origin, origin+duration);
             if (end <= start + 0.05) {
               warnings.push(`REMOVE_RANGE empty/reversed range ${cut.start}-${cut.end} dropped`);
               continue;
             }
-            if (totalCut + (end - start) > maxCut) {
+            const union=cutUnion([...kept,{start,end}],sourceStartSec,sourceStartSec+duration);
+            if (union.reduce((n,r)=>n+r.end-r.start,0) > maxCut) {
               warnings.push(`REMOVE_RANGE range ${cut.start}-${cut.end} dropped (cumulative cut cap 80% of clip)`);
               continue;
             }
@@ -149,19 +156,27 @@ export function sanitizePlanOperations(
           if (ranges.length > 200) {
             warnings.push(`REMOVE_RANGE cut_ranges capped at 200 (had ${ranges.length})`);
           }
-          op.parameters.cut_ranges = kept;
+          op.parameters.cut_ranges = cutUnion(kept,sourceStartSec,sourceStartSec+duration).map(r=>({...r,duration:Number((r.end-r.start).toFixed(3))}));
         }
         break;
       }
 
-      case 'PUNCH_IN':
-        clampParam(op, 'punch_in_start_sec', 0, Math.max(0, duration - 0.4), warnings);
+      case 'PUNCH_IN': {
+        // Planner and renderer use absolute source seconds for this field.
+        // Other operation clocks retain their existing semantics here.
+        const origin=isFiniteNumber(sourceStartSec)&&sourceStartSec>=0?sourceStartSec:0;
+        clampParam(op, 'punch_in_start_sec', origin, origin + Math.max(0, duration - 0.4), warnings);
         clampParam(op, 'punch_in_duration_sec', 0.4, 12, warnings);
         clampParam(op, 'scale', 1.0, 2.0, warnings);
         break;
+      }
 
       case 'CAPTION_STYLE':
-        clampParam(op, 'font_size', 32, 110, warnings);
+        // Producer CAPTION_STYLE does not apply font_family in either renderer.
+        // Never let an unapplied claim of Bungee expand the size range.
+        { const bounds = getCaptionFontSizeBounds(undefined);
+          clampParam(op, 'font_size', bounds.min, bounds.max, warnings); }
+
         if (op.parameters.primary_color !== undefined && !HEX_COLOR_RE.test(String(op.parameters.primary_color))) {
           delete op.parameters.primary_color;
           warnings.push('CAPTION_STYLE:primary_color invalid, removed');

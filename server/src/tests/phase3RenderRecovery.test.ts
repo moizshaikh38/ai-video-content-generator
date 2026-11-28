@@ -31,13 +31,15 @@ describe('Phase 3 — production wiring guards', () => {
   const indexSource = fs.readFileSync(path.resolve(process.cwd(), 'src/index.ts'), 'utf8');
 
   it('starts the render sweep in production startup (immediate recovery pass)', () => {
-    assert.match(indexSource, /runRenderSweep\('startup-recovery'\)/);
+    assert.match(indexSource, /trackedRenderSweep\('startup-recovery'\)/);
   });
 
   it('runs the sweep on an interval with an overlap guard and clears it on shutdown', () => {
     assert.match(indexSource, /renderSweepTimer = setInterval/);
-    assert.match(indexSource, /if \(renderSweepRunning\) return;/);
-    assert.match(indexSource, /if \(renderSweepTimer\) clearInterval\(renderSweepTimer\);/);
+    assert.match(indexSource, /if \(workLifecycle\.isDraining\(\) \|\| renderSweepRunning\) return;/);
+    const cleanupList=indexSource.match(/for\(const timer of\[([^\]]+)\]\)if\(timer\)clearInterval\(timer\)/)?.[1].split(',').map(v=>v.trim());
+    assert(cleanupList,'shutdown must clear its registered timer list');
+    for(const required of ['cleanupTimer','oauthCleanupTimer','renderSweepTimer','multimodalSweepTimer'])assert(cleanupList.includes(required),`${required} must be cleared`);
   });
 
   it('the sweep drains due render jobs through processDueRenderJobs', () => {
@@ -47,8 +49,8 @@ describe('Phase 3 — production wiring guards', () => {
   it('inline render launches go through the concurrency-guarded helper in both controllers', () => {
     const clipController = fs.readFileSync(path.resolve(process.cwd(), 'src/controllers/clipController.ts'), 'utf8');
     const proEditorController = fs.readFileSync(path.resolve(process.cwd(), 'src/controllers/proEditorController.ts'), 'utf8');
-    assert.match(clipController, /launchInlineRender\(clipId, userId, newJob\?\.id\)/);
-    assert.match(proEditorController, /launchInlineRender\(project\.clip_id, userId, newJob\?\.id\)/);
+    assert.match(clipController, /if \(!replayed\) launchInlineRender\(clipId, userId, newJob\.id\)/);
+    assert.match(proEditorController, /if\(!replayed\)launchInlineRender\(project\.clip_id, userId, newJob\.id\)/);
     // The unguarded fire-and-forget pattern must not return.
     assert.doesNotMatch(clipController, /renderClipJob\(clipId, userId, newJob\?\.id\)\.catch/);
     assert.doesNotMatch(proEditorController, /renderClipJob\(project\.clip_id, userId, newJob\?\.id\)\.catch/);

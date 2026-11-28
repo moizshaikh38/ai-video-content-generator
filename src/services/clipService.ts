@@ -1,8 +1,10 @@
+import {waitForClipSelection} from '../lib/waitForClipSelection';
 import { backendRequest } from './backendClient';
 import { ClipCandidate, ClipCandidateStatus, ClipPreferences } from '../types';
 
 export interface AnalyzeClipsResponse {
   status: 'ok';
+  queued?:boolean;selectionJobId?:string;selectionStatus?:string;
   projectId: string;
   count: number;
   candidates: ClipCandidate[];
@@ -29,10 +31,18 @@ class ClipService {
     customNotes?: string,
     clipPreferences?: Partial<ClipPreferences>
   ): Promise<AnalyzeClipsResponse> {
-    return backendRequest<AnalyzeClipsResponse>(`/projects/${projectId}/analyze-clips`, {
+    const initial=await backendRequest<AnalyzeClipsResponse>(`/projects/${projectId}/analyze-clips`, {
       method: 'POST',
+      headers:{'x-vireo-selection-dispatch':'1'},
       body: JSON.stringify({ customNotes, clip_preferences: clipPreferences }),
     });
+    return waitForClipSelection(initial,projectId,jobId=>backendRequest<AnalyzeClipsResponse>(`/projects/${projectId}/clip-candidates?selection_job_id=${encodeURIComponent(jobId)}`));
+  }
+
+  async readSavedSelection(projectId:string,jobId:string):Promise<AnalyzeClipsResponse>{
+    const data=await backendRequest<AnalyzeClipsResponse>(`/projects/${projectId}/clip-candidates?selection_job_id=${encodeURIComponent(jobId)}`);
+    if(data.projectId!==projectId||data.selectionJobId!==jobId||data.selectionStatus!=='completed'||!Array.isArray(data.candidates))throw Error('Saved selection is not confirmed complete. No new generation was started.');
+    return data;
   }
 
   /**
@@ -40,7 +50,11 @@ class ClipService {
    */
   async getClipCandidates(projectId: string): Promise<ClipCandidate[]> {
     const data = await backendRequest<GetClipCandidatesResponse>(`/projects/${projectId}/clip-candidates`);
-    return (data.candidates || []) as ClipCandidate[];
+    if (!Array.isArray(data?.candidates) || data.projectId !== projectId ||
+      data.candidates.some(row => !row || typeof row.id !== 'string' || !row.id || row.project_id !== projectId)) {
+      throw new Error('Saved clip candidates could not be read. Please try loading again.');
+    }
+    return data.candidates;
   }
 
   /**

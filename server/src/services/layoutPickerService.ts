@@ -133,6 +133,9 @@ export class LayoutPickerService {
         };
       }
 
+      if (SmartReframeService.isCrowdScene(samples)) {
+        return {layout:'general',confidence:.7,reason:'Crowded scene with four or more concurrent faces in most samples; a two-speaker split is not supported.',frameCountAnalyzed:samples.length,method:'opencv_heuristics'};
+      }
       let multiFaceCount = 0;
       let singleFaceCount = 0;
       let zeroFaceCount = 0;
@@ -149,16 +152,15 @@ export class LayoutPickerService {
       }
 
       const total = samples.length;
-      const multiFaceRatio = multiFaceCount / total;
       const zeroFaceRatio = zeroFaceCount / total;
 
-      // Two-shot conversation (split layout) detection:
-      // If 2+ faces are detected simultaneously in >= 35% of frames
-      if (multiFaceRatio >= 0.35) {
+      // Two-shot conversation (split layout) detection via shared eligibility gate:
+      const splitEval = SmartReframeService.evaluateSplitEligibility(samples, cvResult.scene_cuts || []);
+      if (splitEval.eligible) {
         return {
           layout: 'split',
-          confidence: Number(Math.min(0.95, 0.6 + multiFaceRatio).toFixed(2)),
-          reason: `Detected multiple concurrent speakers in ${Math.round(multiFaceRatio * 100)}% of analyzed frames.`,
+          confidence: Number(Math.min(0.95, 0.6 + splitEval.pairRatio).toFixed(2)),
+          reason: `Detected two persistent, spatially separated subjects in ${Math.round(splitEval.pairRatio * 100)}% of analyzed frames.`,
           frameCountAnalyzed: total,
           method: 'opencv_heuristics',
         };

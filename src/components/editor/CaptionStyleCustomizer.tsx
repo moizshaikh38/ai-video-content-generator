@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import {CaptionFontSizeInput} from './CaptionFontSizeInput';
 import {
   SunMedium,
   Sparkles,
@@ -13,6 +14,8 @@ import {
 import { EditorCaptionItem } from '../../types';
 import {
   CAPTION_RENDER_FONTS,
+  captionWeightDisplay,
+  getCaptionFontSizeBounds,
   ResolvedCaptionStyle,
 } from '../../lib/captionPresets';
 
@@ -57,15 +60,15 @@ export const CaptionStyleCustomizer: React.FC<CaptionStyleCustomizerProps> = ({
     resolvedStyle?.uppercase ??
     (captionItem?.style === 'bold' || captionItem?.style === 'karaoke' || captionItem?.style === 'highlight');
 
-  const fontWeight =
-    captionItem?.font_weight ??
-    (resolvedStyle ? (resolvedStyle.bold ? 'bold' : 'regular') : 'bold');
+  const weightDisplay = captionWeightDisplay(captionItem, resolvedStyle);
+  const singleWordMode = (captionItem?.max_words_per_cue ?? resolvedStyle?.maxWordsPerCue) === 1;
 
   const fontFamily =
     captionItem?.font_family ??
     resolvedStyle?.fontFamily ??
     (captionItem?.style === 'bold' ? 'Arial Black' : 'Arial');
 
+  const fontSizeBounds=getCaptionFontSizeBounds(fontFamily);
   const fontSize = captionItem?.font_size ?? resolvedStyle?.fontSize ?? 64;
   const letterSpacing = captionItem?.letter_spacing ?? resolvedStyle?.letterSpacing ?? 0;
   const alignment =
@@ -135,6 +138,7 @@ export const CaptionStyleCustomizer: React.FC<CaptionStyleCustomizerProps> = ({
   // Render Live Preview Stage Box
   const renderSamplePreview = () => (
     <div className="p-3 rounded-xl bg-vc-canvas/90 text-center select-none overflow-hidden relative shadow-[inset_0_2px_12px_rgba(0,0,0,0.8)]">
+      <div className="text-[9px] text-vc-text-secondary mb-1">Typography sample</div>
       {hasCustomPos && (
         <button
           type="button"
@@ -150,7 +154,7 @@ export const CaptionStyleCustomizer: React.FC<CaptionStyleCustomizerProps> = ({
       <div
         style={{
           fontFamily: effectiveFontFamily,
-          fontWeight: 900,
+          fontWeight: weightDisplay.weight,
           fontSize: `${Math.min(20, Math.max(13, Math.round(fontSize * 0.26)))}px`,
           letterSpacing: `${letterSpacing}px`,
           textAlign: alignment,
@@ -168,9 +172,9 @@ export const CaptionStyleCustomizer: React.FC<CaptionStyleCustomizerProps> = ({
           style={{
             backgroundColor: boxEnabled
               ? `${boxColor}${Math.round(boxOpacity * 255).toString(16).padStart(2, '0')}`
-              : 'transparent',
-            padding: boxEnabled ? `${Math.round(boxPadding * 0.25)}px ${Math.round(boxPadding * 0.4)}px` : undefined,
-            borderRadius: boxEnabled ? '5px' : undefined,
+              : resolvedStyle?.chips?.rest ?? 'transparent',
+            padding: resolvedStyle?.chips ? '3px 5px' : boxEnabled ? `${Math.round(boxPadding * 0.25)}px ${Math.round(boxPadding * 0.4)}px` : undefined,
+            borderRadius: boxEnabled || resolvedStyle?.chips ? '5px' : undefined,
             color: primaryColor,
             paintOrder: 'stroke fill',
             WebkitTextStroke: strokePx > 0 ? `${strokePx}px ${effectiveOutlineColor}` : undefined,
@@ -179,7 +183,10 @@ export const CaptionStyleCustomizer: React.FC<CaptionStyleCustomizerProps> = ({
           <span>VIRAL HOOKS THAT </span>
           <span
             style={{
-              color: highlightColor,
+              color: resolvedStyle?.chips ? primaryColor : highlightColor,
+              backgroundColor: resolvedStyle?.chips?.active,
+              borderRadius: resolvedStyle?.chips ? '3px' : undefined,
+              padding: resolvedStyle?.chips ? '1px 3px' : undefined,
               display: 'inline-block',
               transform: animationType === 'pop' ? `scale(${animationScale})` : undefined,
               transition: 'transform 0.15s ease',
@@ -197,7 +204,7 @@ export const CaptionStyleCustomizer: React.FC<CaptionStyleCustomizerProps> = ({
         <span>•</span>
         <span>{fontSize}px</span>
         <span>•</span>
-        <span className="capitalize">{fontWeight}</span>
+        <span className="capitalize">{weightDisplay.label}</span>
         <span>•</span>
         <span>{isUppercase ? 'ALL CAPS' : 'Normal'}</span>
       </div>
@@ -237,16 +244,8 @@ export const CaptionStyleCustomizer: React.FC<CaptionStyleCustomizerProps> = ({
           <div className="col-span-4">
             <span className="text-[10px] text-vc-text-secondary font-medium block mb-1">Size</span>
             <div className="h-8 rounded-xl bg-vc-surface1 px-2 flex items-center justify-between text-xs font-mono tabular-nums text-white">
-              <input
-                type="number"
-                min="32"
-                max="110"
-                value={fontSize}
-                onChange={(e) => {
-                  const val = parseInt(e.target.value, 10);
-                  if (!isNaN(val)) onChange({ font_size: Math.max(32, Math.min(110, val)) });
-                }}
-                className="w-8 bg-transparent text-xs font-mono text-white text-center focus:outline-none"
+              <CaptionFontSizeInput value={fontSize} fontFamily={fontFamily} onCommit={next=>onChange({font_size:next})}
+                className="w-14 min-w-0 bg-transparent text-xs font-mono text-white text-center focus:outline-none"
               />
               <span className="text-[10px] text-vc-text-secondary select-none">px</span>
             </div>
@@ -256,8 +255,8 @@ export const CaptionStyleCustomizer: React.FC<CaptionStyleCustomizerProps> = ({
         {/* Range Slider */}
         <input
           type="range"
-          min="32"
-          max="110"
+          min={fontSizeBounds.min}
+          max={fontSizeBounds.max}
           step="1"
           value={fontSize}
           onChange={(e) => onChange({ font_size: parseInt(e.target.value, 10) })}
@@ -268,13 +267,14 @@ export const CaptionStyleCustomizer: React.FC<CaptionStyleCustomizerProps> = ({
       {/* Font Weight & Letter Spacing */}
       <div className="grid grid-cols-2 gap-2">
         <div>
-          <span className="text-[10px] text-vc-text-secondary font-medium block mb-1">Weight</span>
+          <span className="text-[10px] text-vc-text-secondary font-medium block mb-1">Weight <span data-testid="caption-weight-face" className="font-mono">{weightDisplay.label}</span></span>
           <div className="grid grid-cols-2 p-0.5 bg-vc-surface1 rounded-lg ">
             <button
               type="button"
               onClick={() => onChange({ font_weight: 'regular' })}
+              aria-pressed={weightDisplay.toggle === 'regular'}
               className={`py-1 rounded-md text-[11px] font-medium transition flex items-center justify-center ${
-                fontWeight === 'regular'
+                weightDisplay.toggle === 'regular'
                   ? 'bg-white/[0.12] text-white font-semibold border border-white/20 shadow-sm'
                   : 'text-vc-text-secondary hover:text-white'
               }`}
@@ -284,8 +284,9 @@ export const CaptionStyleCustomizer: React.FC<CaptionStyleCustomizerProps> = ({
             <button
               type="button"
               onClick={() => onChange({ font_weight: 'bold' })}
+              aria-pressed={weightDisplay.toggle === 'bold'}
               className={`py-1 rounded-md text-[11px] font-medium transition flex items-center justify-center ${
-                fontWeight !== 'regular'
+                weightDisplay.toggle === 'bold'
                   ? 'bg-white/[0.12] text-white font-semibold border border-white/20 shadow-sm'
                   : 'text-vc-text-secondary hover:text-white'
               }`}
@@ -381,7 +382,7 @@ export const CaptionStyleCustomizer: React.FC<CaptionStyleCustomizerProps> = ({
               type="button"
               onClick={() => onChange({ max_words_per_cue: undefined, max_lines: undefined })}
               className={`py-1 rounded-md text-[11px] font-medium transition flex items-center justify-center ${
-                captionItem?.max_words_per_cue !== 1
+                !singleWordMode
                   ? 'bg-white/[0.12] text-white font-semibold border border-white/20 shadow-sm'
                   : 'text-vc-text-secondary hover:text-white'
               }`}
@@ -392,7 +393,7 @@ export const CaptionStyleCustomizer: React.FC<CaptionStyleCustomizerProps> = ({
               type="button"
               onClick={() => onChange({ max_words_per_cue: 1, max_lines: 1 })}
               className={`py-1 rounded-md text-[11px] font-medium transition flex items-center justify-center ${
-                captionItem?.max_words_per_cue === 1
+                singleWordMode
                   ? 'bg-white/[0.12] text-white font-semibold border border-white/20 shadow-sm'
                   : 'text-vc-text-secondary hover:text-white'
               }`}
@@ -518,6 +519,20 @@ export const CaptionStyleCustomizer: React.FC<CaptionStyleCustomizerProps> = ({
           />
         </div>
       </div>
+
+      {/* Optional readability edit. Keep the reference preset and existing projects unchanged. */}
+      {resolvedStyle?.presetId === 'typewriter' && (
+        <div className="bg-vc-surface1 rounded-xl p-2.5 space-y-1.5">
+          <span className="text-[10px] text-vc-text-secondary block">White letters can disappear over bright footage.</span>
+          <button
+            type="button"
+            data-testid="typewriter-dark-edge"
+            onClick={() => onChange({ stroke_width: 3, stroke_color: '#000000' })}
+            className="text-[11px] text-white bg-white/10 hover:bg-white/20 rounded-lg px-2.5 py-1.5"
+          >Add dark edge</button>
+          <span className="text-[9px] text-vc-text-muted block">Adds a 3px black stroke. Adjust Stroke below or set it to 0 to remove.</span>
+        </div>
+      )}
 
       {/* Stroke Width & Shadow */}
       <div className="grid grid-cols-12 gap-1.5">

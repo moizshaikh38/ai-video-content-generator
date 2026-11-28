@@ -1,3 +1,5 @@
+import {FONT_EM_PER_ASS_SIZE,clampCaptionFontSize,CAPTION_RENDER_FONTS} from '../../lib/captionPresets';
+import {subtitleWordsMatchCue} from '../../../server/src/shared/subtitleWordClockReview';
 import React, { useState, useRef, useEffect, useCallback } from 'react';
 import {
   Play,
@@ -233,6 +235,12 @@ const AVAILABLE_FONTS = [
   'Poppins',
 ];
 
+// Display only. Legacy ASS strips markup, collapses raw newlines and distinguishes
+// hard \N from soft \n under its existing WrapStyle 0. Saved cue text stays intact.
+function legacySubtitlePreviewText(text: string): string {
+  return text.replace(/[{}]/g,'').replace(/[\r\n]+/g,' ').replace(/\\(?![Nn])/g,'/').replace(/[ \t]+/g,' ').trim().replace(/\\N/g,'\n').replace(/\\n/g,' ');
+}
+
 function formatTime(seconds: number): string {
   if (isNaN(seconds) || seconds < 0) return '00:00.00';
   const mins = Math.floor(seconds / 60);
@@ -247,14 +255,20 @@ export const SubtitleEditor: React.FC<SubtitleEditorProps> = ({
   onProjectUpdated,
 }) => {
   const videoRef = useRef<HTMLVideoElement>(null);
+  const pictureRef=useRef<HTMLDivElement>(null);
+  const [pictureHeight,setPictureHeight]=useState(0);
+  useEffect(()=>{const frame=pictureRef.current;if(!frame)return;const measure=()=>setPictureHeight(frame.clientHeight);measure();const observer=new ResizeObserver(measure);observer.observe(frame);return()=>observer.disconnect();},[]);
 
   // Video playback state
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(project.duration_seconds || 0);
+  const [sourceDisplaySize,setSourceDisplaySize]=useState<{width:number;height:number}|null>(null);
+  useEffect(()=>setSourceDisplaySize(null),[previewUrl]);
   const [playbackRate, setPlaybackRate] = useState(1);
   const [isMuted, setIsMuted] = useState(false);
 
+  const cueRevision=useRef(0),styleRevision=useRef(0);
   // Subtitle cues state
   const [cues, setCues] = useState<TimedCaptionCue[]>(project.subtitle_cues || []);
   const [searchFilter, setSearchFilter] = useState('');
@@ -274,6 +288,8 @@ export const SubtitleEditor: React.FC<SubtitleEditorProps> = ({
   // Burn export state
   const [showBurnModal, setShowBurnModal] = useState(false);
   const [burnStatus, setBurnStatus] = useState<BurnStatusResponse | null>(null);
+  const burnPollRef=useRef<ReturnType<typeof setInterval>|null>(null);
+  useEffect(()=>()=>{if(burnPollRef.current)clearInterval(burnPollRef.current);burnPollRef.current=null;},[project.id]);
   const [isStartingBurn, setIsStartingBurn] = useState(false);
   const [entitlements, setEntitlements] = useState<PlanEntitlements | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
@@ -295,6 +311,8 @@ export const SubtitleEditor: React.FC<SubtitleEditorProps> = ({
   const handleLoadedMetadata = () => {
     if (videoRef.current) {
       setDuration(videoRef.current.duration);
+      const {videoWidth:width,videoHeight:height}=videoRef.current;
+      if(Number.isFinite(width)&&Number.isFinite(height)&&width>0&&height>0)setSourceDisplaySize({width,height});
     }
   };
 
@@ -341,6 +359,7 @@ export const SubtitleEditor: React.FC<SubtitleEditorProps> = ({
       copy[index] = { ...copy[index], text };
       return copy;
     });
+    cueRevision.current++;
     setHasUnsavedCues(true);
   };
 
@@ -361,6 +380,7 @@ export const SubtitleEditor: React.FC<SubtitleEditorProps> = ({
       copy[index] = cue;
       return copy;
     });
+    cueRevision.current++;
     setHasUnsavedCues(true);
   };
 
@@ -378,11 +398,13 @@ export const SubtitleEditor: React.FC<SubtitleEditorProps> = ({
       const updated = [...prev, newCue].sort((a, b) => a.start - b.start);
       return updated;
     });
+    cueRevision.current++;
     setHasUnsavedCues(true);
   };
 
   const handleDeleteCue = (index: number) => {
     setCues((prev) => prev.filter((_, i) => i !== index));
+    cueRevision.current++;
     setHasUnsavedCues(true);
   };
 
@@ -407,6 +429,7 @@ export const SubtitleEditor: React.FC<SubtitleEditorProps> = ({
       copy.splice(index, 1, cue1, cue2);
       return copy;
     });
+    cueRevision.current++;
     setHasUnsavedCues(true);
   };
 
@@ -427,23 +450,28 @@ export const SubtitleEditor: React.FC<SubtitleEditorProps> = ({
       copy.splice(index, 2, merged);
       return copy;
     });
+    cueRevision.current++;
     setHasUnsavedCues(true);
   };
 
   // Save Cues to backend
-  const handleSaveCues = async () => {
-    if (isSavingCues) return;
+  const handleSaveCues = async (requireSuccess=false) => {
+    if (isSavingCues){if(requireSuccess)throw new Error('Subtitle cues are still saving. Wait before exporting.');return;}
+    const revision=cueRevision.current;
     setIsSavingCues(true);
     setExportError(null);
     try {
       const res = await SubtitleService.updateCues(project.id, cues);
+      if(revision!==cueRevision.current)throw new Error('Subtitle cues changed while saving. Save the current edits before exporting.');
       setCues(res.cues);
       setHasUnsavedCues(false);
+      setBurnStatus(null);
       if (onProjectUpdated) {
         onProjectUpdated({ ...project, subtitle_cues: res.cues });
       }
     } catch (err: any) {
       setExportError(err.message || 'Failed to save subtitle cues.');
+      if(requireSuccess)throw err;
     } finally {
       setIsSavingCues(false);
     }
@@ -452,28 +480,34 @@ export const SubtitleEditor: React.FC<SubtitleEditorProps> = ({
   // Style change handler
   const handleStyleChange = (updates: Partial<SubtitleStyleConfig>) => {
     setStyle((prev) => ({ ...prev, ...updates }));
+    styleRevision.current++;
     setHasUnsavedStyle(true);
   };
 
   const handleApplyPreset = (presetConfig: SubtitleStyleConfig) => {
     setStyle(presetConfig);
+    styleRevision.current++;
     setHasUnsavedStyle(true);
   };
 
   // Save style to backend
-  const handleSaveStyle = async () => {
-    if (isSavingStyle) return;
+  const handleSaveStyle = async (requireSuccess=false) => {
+    if (isSavingStyle){if(requireSuccess)throw new Error('Subtitle style is still saving. Wait before exporting.');return;}
+    const revision=styleRevision.current;
     setIsSavingStyle(true);
     setExportError(null);
     try {
       const res = await SubtitleService.updateStyle(project.id, style);
+      if(revision!==styleRevision.current)throw new Error('Subtitle style changed while saving. Save the current edits before exporting.');
       setStyle(res.style);
       setHasUnsavedStyle(false);
+      setBurnStatus(null);
       if (onProjectUpdated) {
         onProjectUpdated({ ...project, subtitle_style: res.style });
       }
     } catch (err: any) {
       setExportError(err.message || 'Failed to save subtitle style.');
+      if(requireSuccess)throw err;
     } finally {
       setIsSavingStyle(false);
     }
@@ -501,29 +535,36 @@ export const SubtitleEditor: React.FC<SubtitleEditorProps> = ({
     setIsStartingBurn(true);
     setExportError(null);
     setShowBurnModal(true);
+    setBurnStatus(null);
     try {
+      if(isSavingCues||isSavingStyle)throw new Error('Subtitle changes are still saving. Wait before exporting.');
+      const cueVersion=cueRevision.current,styleVersion=styleRevision.current;
       // First persist unsaved cues or style if needed
-      if (hasUnsavedCues) await handleSaveCues();
-      if (hasUnsavedStyle) await handleSaveStyle();
+      if (hasUnsavedCues) await handleSaveCues(true);
+      if (hasUnsavedStyle) await handleSaveStyle(true);
 
+      if(cueVersion!==cueRevision.current||styleVersion!==styleRevision.current)throw new Error('Subtitle changes were made while saving. Save the current edits before exporting.');
       await SubtitleService.startBurn(project.id);
       pollBurnStatus();
     } catch (err: any) {
       setExportError(err.message || 'Failed to start video rendering.');
+      setBurnStatus({status:'failed',progress:0,stage:'save_or_start_failed',error:err.message || 'Video rendering did not start.'});
       setIsStartingBurn(false);
     }
   };
 
   // Poll burn status
   const pollBurnStatus = useCallback(() => {
-    let cancelled = false;
+    if(burnPollRef.current)clearInterval(burnPollRef.current);
     const interval = setInterval(async () => {
-      if (cancelled) return;
+      if (burnPollRef.current!==interval) return;
       try {
         const res = await SubtitleService.getBurnStatus(project.id);
+        if(burnPollRef.current!==interval)return;
         setBurnStatus(res.burnStatus);
-        if (res.burnStatus.status === 'ready' || res.burnStatus.status === 'failed') {
+        if (['ready','failed','idle'].includes(res.burnStatus.status)) {
           clearInterval(interval);
+          burnPollRef.current=null;
           setIsStartingBurn(false);
         }
       } catch (err) {
@@ -531,22 +572,23 @@ export const SubtitleEditor: React.FC<SubtitleEditorProps> = ({
       }
     }, 2000);
 
-    return () => {
-      cancelled = true;
-      clearInterval(interval);
-    };
+    burnPollRef.current=interval;
   }, [project.id]);
 
   // Filtered cues
+  const indexedCues=cues.map((cue,index)=>({cue,index}));
   const filteredCues = searchFilter.trim()
-    ? cues.filter((c) => c.text.toLowerCase().includes(searchFilter.toLowerCase()))
-    : cues;
+    ? indexedCues.filter(({cue}) => cue.text.toLowerCase().includes(searchFilter.toLowerCase()))
+    : indexedCues;
 
   // Active cue for overlay
   const activeCue = activeCueIndex !== null ? cues[activeCueIndex] : null;
 
   // Compute CSS for active subtitle overlay
   const getOverlayStyle = (): React.CSSProperties => {
+    const savedFontSize=Math.min(120,Math.max(16,Number(style.fontSize)||54));
+    const legacyStudioPreset=['hormozi','neon','beast','clean','karaoke','minimal'].includes(style.preset||'hormozi');
+    const family=(CAPTION_RENDER_FONTS as readonly string[]).includes(style.fontFamily?.trim()||'')?style.fontFamily!.trim():'Arial';
     const pos = style.position || 'bottom';
     const align = style.alignment || 'center';
 
@@ -563,9 +605,9 @@ export const SubtitleEditor: React.FC<SubtitleEditorProps> = ({
 
     const textShadowList: string[] = [];
     if (style.strokeEnabled) {
-      const sw = style.strokeWidth || 3;
+      const sw = typeof style.strokeWidth==='number'&&Number.isFinite(style.strokeWidth)?Math.max(0,style.strokeWidth):3;
       const sc = style.strokeColor || '#000000';
-      textShadowList.push(
+      if(sw>0)textShadowList.push(
         `-${sw}px -${sw}px 0 ${sc}`,
         `${sw}px -${sw}px 0 ${sc}`,
         `-${sw}px ${sw}px 0 ${sc}`,
@@ -573,13 +615,18 @@ export const SubtitleEditor: React.FC<SubtitleEditorProps> = ({
       );
     }
     if (style.shadowEnabled) {
-      const depth = style.shadowDepth || 3;
-      const shadowColor = style.shadowColor || 'rgba(0,0,0,0.8)';
-      textShadowList.push(`${depth}px ${depth}px ${depth * 2}px ${shadowColor}`);
+      const depth = typeof style.shadowDepth==='number'&&Number.isFinite(style.shadowDepth)?Math.max(0,style.shadowDepth):3;
+      let shadowColor = style.shadowColor || 'rgba(0,0,0,0.8)';
+      if(!style.boxEnabled && typeof style.shadowOpacity==='number' && Number.isFinite(style.shadowOpacity) && /^#[0-9a-fA-F]{6}$/.test(shadowColor)){
+        const rgb=[1,3,5].map(i=>parseInt(shadowColor.slice(i,i+2),16));
+        shadowColor=`rgba(${rgb.join(',')},${Math.min(1,Math.max(0,style.shadowOpacity))})`;
+      }
+      if(depth>0)textShadowList.push(`${depth}px ${depth}px ${depth * 2}px ${shadowColor}`);
     }
 
     return {
       position: 'absolute',
+      whiteSpace: ['hormozi','neon','beast','clean','karaoke','minimal'].includes(style.preset||'hormozi') ? 'pre-line' : undefined,
       left: '50%',
       transform: pos === 'middle' ? 'translate(-50%, -50%)' : 'translateX(-50%)',
       top: topVal,
@@ -587,8 +634,8 @@ export const SubtitleEditor: React.FC<SubtitleEditorProps> = ({
       width: '90%',
       maxWidth: '560px',
       textAlign: align,
-      fontFamily: style.fontFamily || 'Montserrat, sans-serif',
-      fontSize: `${Math.max(16, Math.min(48, (style.fontSize || 42) * 0.55))}px`,
+      fontFamily: family,
+      fontSize: `${legacyStudioPreset?clampCaptionFontSize(savedFontSize,family,64)*(pictureHeight/1080)*(FONT_EM_PER_ASS_SIZE[family as keyof typeof FONT_EM_PER_ASS_SIZE]??FONT_EM_PER_ASS_SIZE.Arial):Math.max(16,Math.min(48,(style.fontSize||42)*0.55))}px`,
       fontWeight: style.fontWeight || 800,
       color: style.textColor || '#FFFFFF',
       textTransform: style.uppercase ? 'uppercase' : 'none',
@@ -605,8 +652,11 @@ export const SubtitleEditor: React.FC<SubtitleEditorProps> = ({
     };
   };
 
+  const wordClockFallbackCount=style.preset==='karaoke'?cues.filter(cue=>!subtitleWordsMatchCue(cue)).length:0;
+
   return (
     <div className="space-y-6">
+      {wordClockFallbackCount>0 && <p role="status" className="rounded-xl border border-amber-400/30 bg-amber-400/10 p-3 text-sm leading-relaxed text-amber-200 break-words">Word highlighting is unavailable for {wordClockFallbackCount} subtitle{wordClockFallbackCount===1?'':'s'}. After saving, export uses your subtitle text for each full subtitle duration, without guessed word timing.</p>}
       {/* Top Studio Action Bar */}
       <div className="flex flex-wrap items-center justify-between gap-4 p-4 rounded-2xl bg-zinc-900/90 border border-zinc-800 shadow-xl backdrop-blur-md">
         <div className="flex items-center gap-3">
@@ -706,11 +756,14 @@ export const SubtitleEditor: React.FC<SubtitleEditorProps> = ({
         {/* LEFT COLUMN: Video Player & Controls (col-span-6)       */}
         {/* ======================================================== */}
         <div className="lg:col-span-6 space-y-4">
-          <div className="relative rounded-2xl bg-black border border-zinc-800 overflow-hidden shadow-2xl aspect-[9/16] max-h-[620px] mx-auto flex items-center justify-center">
+          <div ref={pictureRef} data-subtitle-picture-frame className="relative rounded-2xl bg-black border border-zinc-800 overflow-hidden shadow-2xl mx-auto flex items-center justify-center" style={{aspectRatio:sourceDisplaySize?`${sourceDisplaySize.width} / ${sourceDisplaySize.height}`:'9 / 16',width:'100%',maxWidth:sourceDisplaySize?`${620*sourceDisplaySize.width/sourceDisplaySize.height}px`:'348.75px'}}>
             {previewUrl ? (
               <video
+                key={previewUrl}
                 ref={videoRef}
                 src={previewUrl}
+                onLoadStart={()=>setSourceDisplaySize(null)}
+                onError={()=>setSourceDisplaySize(null)}
                 playsInline
                 className="w-full h-full object-contain"
                 onTimeUpdate={handleTimeUpdate}
@@ -726,9 +779,9 @@ export const SubtitleEditor: React.FC<SubtitleEditorProps> = ({
             )}
 
             {/* LIVE SUBTITLE OVERLAY */}
-            {activeCue && (
-              <div style={getOverlayStyle()}>
-                {activeCue.text}
+            {activeCue && sourceDisplaySize && (
+              <div data-subtitle-overlay style={getOverlayStyle()}>
+                {['hormozi','neon','beast','clean','karaoke','minimal'].includes(style.preset||'hormozi')?legacySubtitlePreviewText(activeCue.text):activeCue.text}
               </div>
             )}
 
@@ -859,7 +912,7 @@ export const SubtitleEditor: React.FC<SubtitleEditorProps> = ({
                   placeholder="Search subtitle text..."
                   value={searchFilter}
                   onChange={(e) => setSearchFilter(e.target.value)}
-                  className="flex-1 px-3 py-1.5 rounded-lg bg-zinc-800/80 border border-zinc-700/60 text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-violet-500"
+                  className="flex-1 min-w-0 px-3 py-1.5 rounded-lg bg-zinc-800/80 border border-zinc-700/60 text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-violet-500"
                 />
                 <Button
                   variant="outline"
@@ -879,7 +932,7 @@ export const SubtitleEditor: React.FC<SubtitleEditorProps> = ({
                     No subtitles match your search query.
                   </div>
                 ) : (
-                  filteredCues.map((cue, index) => {
+                  filteredCues.map(({cue,index}) => {
                     const isActive = activeCueIndex === index;
                     return (
                       <div
@@ -1036,12 +1089,12 @@ export const SubtitleEditor: React.FC<SubtitleEditorProps> = ({
                         }`}
                       >
                         <div className="flex items-center justify-between gap-1 mb-1">
-                          <span className="text-xs font-bold text-white truncate flex items-center gap-1">
+                          <span className="text-xs font-bold text-white flex items-center gap-1 min-w-0">
                             {!isAllowed && <Lock className="size-3 text-amber-400 shrink-0" />}
-                            {p.name}
+                            <span className="truncate">{p.name}</span>
                           </span>
                           <span
-                            className={`text-[9px] font-semibold px-1.5 py-0.5 rounded-full ${
+                            className={`text-[9px] font-semibold px-1.5 py-0.5 rounded-full shrink-0 ${
                               !isAllowed
                                 ? 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
                                 : 'bg-violet-500/20 text-violet-300'
@@ -1154,7 +1207,7 @@ export const SubtitleEditor: React.FC<SubtitleEditorProps> = ({
                         type="text"
                         value={style.textColor || '#FFFFFF'}
                         onChange={(e) => handleStyleChange({ textColor: e.target.value })}
-                        className="flex-1 px-2 py-1 rounded bg-zinc-800 border border-zinc-700 text-xs text-white font-mono"
+                        className="flex-1 min-w-0 px-2 py-1 rounded bg-zinc-800 border border-zinc-700 text-xs text-white font-mono"
                       />
                     </div>
                   </div>
@@ -1172,7 +1225,7 @@ export const SubtitleEditor: React.FC<SubtitleEditorProps> = ({
                         type="text"
                         value={style.highlightColor || '#FACC15'}
                         onChange={(e) => handleStyleChange({ highlightColor: e.target.value })}
-                        className="flex-1 px-2 py-1 rounded bg-zinc-800 border border-zinc-700 text-xs text-white font-mono"
+                        className="flex-1 min-w-0 px-2 py-1 rounded bg-zinc-800 border border-zinc-700 text-xs text-white font-mono"
                       />
                     </div>
                   </div>
@@ -1272,7 +1325,7 @@ export const SubtitleEditor: React.FC<SubtitleEditorProps> = ({
                 <Button
                   variant="brand"
                   size="sm"
-                  onClick={handleSaveStyle}
+                  onClick={()=>void handleSaveStyle()}
                   disabled={isSavingStyle}
                   className="w-full text-xs font-bold"
                 >
@@ -1327,7 +1380,7 @@ export const SubtitleEditor: React.FC<SubtitleEditorProps> = ({
             )}
 
             {/* Render Status & Progress */}
-            {burnStatus?.status === 'ready' ? (
+            {burnStatus?.status === 'ready' && !hasUnsavedCues && !hasUnsavedStyle ? (
               <div className="p-4 rounded-xl bg-emerald-500/10 border border-emerald-500/20 text-center space-y-3">
                 <CheckCircle2 className="size-10 mx-auto text-emerald-400" />
                 <div>
@@ -1362,18 +1415,25 @@ export const SubtitleEditor: React.FC<SubtitleEditorProps> = ({
               <div className="p-4 rounded-xl bg-red-500/10 border border-red-500/20 text-center space-y-3">
                 <AlertCircle className="size-10 mx-auto text-red-400" />
                 <div>
-                  <h4 className="text-sm font-bold text-white">Rendering Failed</h4>
+                  <h4 className="text-sm font-bold text-white">{burnStatus.stage==='save_or_start_failed'?'Export Not Started':'Rendering Failed'}</h4>
                   <p className="text-xs text-red-300/80">{burnStatus.error || 'FFmpeg process failed'}</p>
                 </div>
                 <Button
                   variant="brand"
                   size="sm"
                   onClick={handleStartBurn}
+                  disabled={burnStatus?.retryBlocked}
                   className="text-xs font-bold"
                 >
                   <RotateCw className="size-3.5 mr-1.5" />
                   Retry Export
                 </Button>
+              </div>
+            ) : burnStatus?.status==='idle' ? (
+              <div className="p-4 rounded-xl bg-amber-500/10 border border-amber-500/20 text-center space-y-3">
+                <h4 className="text-sm font-bold text-white">Export Needs Rendering</h4>
+                <p className="text-xs text-amber-200">Subtitle settings changed. Render the current version before downloading.</p>
+                <Button variant="brand" size="sm" onClick={handleStartBurn} disabled={burnStatus.retryBlocked}>Render Current Version</Button>
               </div>
             ) : (
               <div className="p-6 rounded-xl bg-zinc-950/80 border border-zinc-800 text-center space-y-4">

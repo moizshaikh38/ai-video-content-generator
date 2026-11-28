@@ -1,3 +1,4 @@
+import{OwnedLibraryVideoPreview}from'./OwnedLibraryVideoPreview';
 import React, { useState, useEffect, useRef } from 'react';
 import {
   Video,
@@ -122,6 +123,8 @@ export const MediaBin: React.FC<MediaBinProps> = ({
   const [stockItems, setStockItems] = useState<NormalizedMediaItem[]>([]);
   const [loadingStock, setLoadingStock] = useState(false);
   const [previewItem, setPreviewItem] = useState<NormalizedMediaItem | null>(null);
+  const [insertionError, setInsertionError] = useState<string | null>(null);
+  const [libraryError,setLibraryError]=useState<string|null>(null);
 
   // Load capabilities & initial media
   useEffect(() => {
@@ -148,9 +151,11 @@ export const MediaBin: React.FC<MediaBinProps> = ({
     }
   };
 
-  const loadLibraryMedia = async () => {
+  const loadLibraryMedia = async (refresh=false) => {
     setLoadingMedia(true);
+    setLibraryError(null);
     try {
+      if(project.project_id&&['Project','Clips'].includes(librarySubTab))await mediaService.syncProjectLibrary(project.project_id,refresh);
       const filter: MediaSearchFilter = {
         query: searchQuery.trim() || undefined,
         media_type: mediaTypeFilter === 'ALL' ? undefined : (mediaTypeFilter as any),
@@ -172,6 +177,7 @@ export const MediaBin: React.FC<MediaBinProps> = ({
       setMediaItems(res.items || []);
     } catch (e) {
       console.error('Failed to load media items', e);
+      setLibraryError('Could not load project media. Use Refresh to retry.');
       setMediaItems([]);
     } finally {
       setLoadingMedia(false);
@@ -279,6 +285,7 @@ export const MediaBin: React.FC<MediaBinProps> = ({
   };
 
   const handleInsertDirectAsset = async (asset: NormalizedMediaItem) => {
+    setInsertionError(null);
     try {
       await mediaService.insertDirectBroll(
         project.id,
@@ -288,15 +295,9 @@ export const MediaBin: React.FC<MediaBinProps> = ({
       );
       if (onRefreshProject) onRefreshProject();
     } catch (e: any) {
-      // Fallback: use callback to add to project timeline
-      const trackType: EditorTrackType =
-        asset.media_type === 'AUDIO' ? 'AUDIO' : asset.media_type === 'IMAGE' ? 'IMAGE' : 'VIDEO';
-      onAddMediaToTimeline(
-        trackType,
-        asset.title,
-        asset.source_url || asset.preview_url,
-        asset.duration || 3
-      );
+      // A rejected owned-asset insertion must not become an unverified local
+      // timeline mutation using a stale source or preview URL.
+      setInsertionError(e instanceof Error && e.message ? e.message : 'Could not add this media. Choose it again or retry.');
     }
   };
 
@@ -305,6 +306,12 @@ export const MediaBin: React.FC<MediaBinProps> = ({
 
   return (
     <div className="w-full h-full bg-vc-surface1 flex flex-col text-xs text-vc-text-secondary select-none animate-panelSlideIn">
+      {libraryError&&<div role="alert" className="m-2 rounded-lg border border-red-400/30 bg-red-500/10 px-3 py-2 text-xs text-red-200">{libraryError}</div>}
+      {insertionError && (
+        <div role="alert" className="m-2 rounded-lg border border-red-400/30 bg-red-500/10 px-3 py-2 text-xs text-red-200">
+          {insertionError}
+        </div>
+      )}
       {/* Hidden File Input for Direct Uploads (Library mode) */}
       <input
         ref={fileInputRef}
@@ -320,6 +327,7 @@ export const MediaBin: React.FC<MediaBinProps> = ({
           <div className="flex items-center gap-2 font-semibold text-white">
             <Folder className="w-4 h-4 text-vc-text-secondary" />
             <span className="text-sm">Media Library</span>
+            <button type="button" onClick={()=>void loadLibraryMedia(true)} disabled={loadingMedia} className="text-xs underline disabled:opacity-50">Refresh</button>
           </div>
 
           <button
@@ -400,7 +408,7 @@ export const MediaBin: React.FC<MediaBinProps> = ({
               </div>
               <button
                 type="button"
-                onClick={loadLibraryMedia}
+                onClick={()=>void loadLibraryMedia()}
                 className="hover:text-white flex items-center gap-1"
                 title="Refresh media"
               >
@@ -489,7 +497,7 @@ export const MediaBin: React.FC<MediaBinProps> = ({
                       <Plus className="w-3 h-3" />
                       <span>Use this</span>
                     </button>
-                    {item.preview_url && (
+                    {(item.preview_url || item.media_type==='VIDEO'&&item.source_url?.startsWith('users/')) && (
                       <button
                         type="button"
                         onClick={() => setPreviewItem(item)}
@@ -772,7 +780,7 @@ export const MediaBin: React.FC<MediaBinProps> = ({
                           <Plus className="w-3 h-3" />
                           <span>Place at {currentTime.toFixed(1)}s</span>
                         </button>
-                        {item.preview_url && (
+                        {(item.preview_url || item.media_type==='VIDEO'&&item.source_url?.startsWith('users/')) && (
                           <button
                             type="button"
                             onClick={() => setPreviewItem(item)}
@@ -823,6 +831,8 @@ export const MediaBin: React.FC<MediaBinProps> = ({
                     className="w-full"
                   />
                 </div>
+              ) : previewItem.media_type==='VIDEO'&&previewItem.source_url?.startsWith('users/') ? (
+                <OwnedLibraryVideoPreview assetId={previewItem.id} sourcePath={previewItem.source_url} title={previewItem.title}/>
               ) : (
                 <video
                   src={previewItem.source_url || previewItem.preview_url}

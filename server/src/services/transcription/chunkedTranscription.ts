@@ -1,3 +1,4 @@
+import{runTranscriptionWindows}from'./settleTranscriptionWindows.js';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -90,11 +91,44 @@ function clippedSegmentText(segText: string, segWords: NormalizedTranscriptWord[
   return kept.map((w) => w.word).join(' ');
 }
 
+/** Reject a seam when ownership would discard words with no corresponding owned
+ * recognition in a neighbouring window. Overlap does not authorize text loss. */
+export function assertChunkSeamCoverage(parts: Array<{plan:AudioChunkPlan;result:NormalizedTranscriptionResult}>):void {
+ const ordered=[...parts].sort((a,b)=>a.plan.index-b.plan.index);
+ const timed=ordered.flatMap(({plan,result},index)=>(result.words||[]).map(w=>({
+  word:normalizeWord(w.word),start:w.start+plan.startSec,end:w.end+plan.startSec,
+  part:index,owned:owns(plan,(w.start+w.end)/2+plan.startSec,index===ordered.length-1)
+ })));
+ const hasCompoundMatch=(target:string,candidates:typeof timed):boolean=>{
+  for(let start=0;start<candidates.length;start++){
+   let joined='';
+   for(let end=start;end<Math.min(candidates.length,start+3);end++){
+    joined+=candidates[end].word;
+    if(joined===target)return true;
+    if(joined.length>=target.length)break;
+   }
+  }
+  return false;
+ };
+ for(let idx=0;idx<timed.length;idx++){
+  const w=timed[idx];
+  if(w.owned||!w.word)continue;
+  const windowOwned=timed.filter(other=>other.owned&&other.part!==w.part&&Math.abs(other.start-w.start)<=1.25);
+  const exactMatch=windowOwned.some(other=>other.word===w.word);
+  if(exactMatch)continue;
+  if(hasCompoundMatch(w.word,windowOwned))continue;
+  const localUnowned=timed.filter(u=>!u.owned&&u.part===w.part&&Math.abs(u.start-w.start)<=1.25);
+  const splitMatch=windowOwned.some(other=>hasCompoundMatch(other.word,localUnowned));
+  if(!splitMatch)throw Object.assign(new Error('Overlapping transcript windows disagree at a seam. Audio review is required; no boundary word was silently discarded.'),{code:'TRANSCRIPTION_SEAM_REVIEW_REQUIRED'});
+ }
+}
+
 /** Stitches per-window results into one transcript on the source clock (pure; unit-tested). */
 export function mergeChunkTranscripts(
   parts: Array<{ plan: AudioChunkPlan; result: NormalizedTranscriptionResult }>,
   totalSec: number
 ): NormalizedTranscriptionResult {
+  assertChunkSeamCoverage(parts);
   const ordered = [...parts].sort((a, b) => a.plan.index - b.plan.index);
   const words: NormalizedTranscriptWord[] = [];
   const segments: NormalizedTranscriptSegment[] = [];
@@ -105,15 +139,24 @@ export function mergeChunkTranscripts(
     const offset = plan.startSec;
     const chunkWords = (result.words || []).map((w) => ({
       word: w.word,
+      ...(w.confidence !== undefined ? {confidence:w.confidence} : {}),
+      ...(w.speakerId !== undefined ? {speakerId:w.speakerId} : {}),
+      ...(w.kind !== undefined ? {kind:w.kind} : {}),
       start: round3(w.start + offset),
       end: round3(w.end + offset),
     }));
-    // Two windows can time the same boundary word a few ms apart, so both claim it; the later copy goes.
+    // Two windows can time the same boundary word a few ms apart, so both claim it; the later copy goes,
+    // unless the later chunk itself contains an earlier occurrence of the same word (legitimate repetition).
     const recent = words.slice(-6);
-    const ownedWords = chunkWords.filter((w) => {
+    const ownedWords = chunkWords.filter((w, wordIdx) => {
       if (!owns(plan, (w.start + w.end) / 2, isLast)) return false;
       if (i === 0 || Math.abs(w.start - plan.ownStartSec) > 1.5) return true;
-      return !recent.some((p) => normalizeWord(p.word) === normalizeWord(w.word) && Math.abs(p.start - w.start) < 0.6);
+      const norm = normalizeWord(w.word);
+      const repeatedInSameChunk = chunkWords
+        .slice(0, wordIdx)
+        .some((prev) => normalizeWord(prev.word) === norm && Math.abs(w.start - prev.start) <= 1.0);
+      if (repeatedInSameChunk) return true;
+      return !recent.some((p) => normalizeWord(p.word) === norm && Math.abs(p.start - w.start) < 0.6);
     });
     words.push(...ownedWords);
 
@@ -127,7 +170,7 @@ export function mergeChunkTranscripts(
       if (segWords.length === 0) {
         // No timing detail to split on: the window holding the segment's midpoint keeps it whole.
         if (owns(plan, (start + end) / 2, isLast) && seg.text.trim()) {
-          segments.push({ start, end, text: seg.text.trim() });
+          segments.push({ ...seg, start, end, text: seg.text.trim() });
         }
         continue;
       }
@@ -135,6 +178,7 @@ export function mergeChunkTranscripts(
       const text = clippedSegmentText(seg.text.trim(), segWords, kept);
       if (!text) continue;
       segments.push({
+        ...seg,
         start: kept.length === segWords.length ? start : kept[0].start,
         end: kept.length === segWords.length ? end : kept[kept.length - 1].end,
         text,
@@ -148,13 +192,19 @@ export function mergeChunkTranscripts(
 
   segments.sort((a, b) => a.start - b.start);
   words.sort((a, b) => a.start - b.start);
-  const language = [...languageVotes.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] || 'en';
+  const language = [...languageVotes.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] || '';
 
   const lastEnd = Math.max(segments[segments.length - 1]?.end || 0, words[words.length - 1]?.end || 0);
   return {
     text: segments.map((s) => s.text).join(' ').trim(),
     language,
     durationSeconds: round3(Math.max(totalSec, lastEnd)),
+    provenance: ordered[0]?.result.provenance,
+    ...(ordered.length && ordered.every(p=>p.result.usage) ? {usage:{
+      costUsd:ordered.reduce((sum,p)=>sum+p.result.usage!.costUsd,0),
+      ...(ordered.every(p=>p.result.usage?.audioSeconds!==undefined) ? {audioSeconds:ordered.reduce((sum,p)=>sum+p.result.usage!.audioSeconds!,0)} : {}),
+    }} : {}),
+    timingIssues: ordered.flatMap(({plan,result}) => (result.timingIssues || []).map(issue => ({...issue,sourceOffset:plan.startSec}))),
     segments,
     words,
   };
@@ -236,8 +286,8 @@ export async function transcribeAudioFast(
   const workDir = fs.mkdtempSync(path.join(os.tmpdir(), `vireo-chunks-${crypto.randomUUID().slice(0, 8)}-`));
   const started = Date.now();
   try {
-    const parts = await Promise.all(
-      plans.map(async (plan) => {
+    const parts = await runTranscriptionWindows(
+      plans.map((plan) => async () => {
         const chunkPath = path.join(workDir, `chunk-${plan.index}.mp3`);
         await cutAudioWindow(audio.audioPath, plan, plan.index === plans.length - 1, chunkPath);
         const buffer = await fs.promises.readFile(chunkPath);
@@ -262,7 +312,7 @@ export async function transcribeAudioFast(
     }
     return merged;
   } catch (err) {
-    if (!fitsOneRequest) throw err;
+    if ((err as any)?.noAutomaticRetry || provider.allowWholeFileFallback === false || !fitsOneRequest || ['TRANSCRIPTION_PROVIDER_CREDITS_UNAVAILABLE','TRANSCRIPT_WORD_TEXT_REVIEW_REQUIRED','TRANSCRIPT_REVIEW_REQUIRED','TRANSCRIPTION_SEAM_REVIEW_REQUIRED','PARAKEET_WORD_TIMING_REQUIRED','MAI_WORD_TIMING_REQUIRED','PARAKEET_LANGUAGE_REVIEW_REQUIRED','TRANSCRIPTION_POLICY_REVIEW_REQUIRED','TRANSCRIPTION_ENTITLEMENT_REVIEW_REQUIRED'].includes((err as any)?.code)) throw err;
     const msg = err instanceof Error ? err.message : String(err);
     logger.warn(`[Transcription] Parallel windows failed (${msg}); retrying as a single request.`);
     return provider.transcribeAudio(audio.audioBuffer, fileName, 'audio/mp3', options);

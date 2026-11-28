@@ -1,3 +1,4 @@
+import {createOrderedWordBoundarySafety} from '../../shared/orderedWordBoundarySafety.js';
 import {
   SceneCutPoint,
   AudioSilenceInterval,
@@ -37,7 +38,7 @@ export interface ShotBoundaryFusionResult {
 }
 
 export class ShotBoundaryFusionService {
-  private static readonly TERMINAL_PUNCTUATION_REGEX = /[.!?]+$/;
+  private static readonly TERMINAL_PUNCTUATION_REGEX = /[.!?।॥]+[\"'”’)]*$/;
   private static readonly CLAUSE_PUNCTUATION_REGEX = /[,;—–-]+$/;
   private static readonly INCOMPLETE_CONJUNCTIONS = new Set([
     'and', 'but', 'or', 'so', 'because', 'although', 'though', 'since',
@@ -66,15 +67,23 @@ export class ShotBoundaryFusionService {
 
     const warnings: string[] = [];
     const minDur = Math.max(1.5, targetDuration.min);
-    const maxDur = Math.min(Math.max(minDur + 2, targetDuration.max), totalVideoDuration);
+    const maxDur = Math.min(Math.max(minDur, targetDuration.max), totalVideoDuration);
 
-    let currentStart = Math.max(0, Math.min(rawStart, totalVideoDuration - 0.5));
-    let currentEnd = Math.min(totalVideoDuration, Math.max(currentStart + 0.5, rawEnd));
+    let currentStart = Number(Math.max(0, Math.min(rawStart, totalVideoDuration - 0.5)).toFixed(3));
+    let currentEnd = Number(Math.min(totalVideoDuration, Math.max(currentStart + 0.5, rawEnd)).toFixed(3));
 
     // Sort words and scene cuts chronologically
     const sortedWords = [...words]
-      .filter((w) => typeof w.start === 'number' && typeof w.end === 'number' && w.end >= w.start)
+      .filter((w) => Number.isFinite(w.start) && Number.isFinite(w.end) && w.start >= 0 && w.end > w.start && typeof w.word === 'string')
+      // Output/candidate times are millisecond precision. Normalize provider
+      // float noise once so a rounded endpoint is not a false partial word.
+      .map((w) => ({...w,start:Number(w.start.toFixed(3)),end:Number(w.end.toFixed(3))}))
+      .filter((w) => w.end > w.start)
       .sort((a, b) => a.start - b.start);
+
+    // Duration expansion/contraction probes many candidate edges. Index the
+    // same normalized clocks once instead of scanning all words per edge.
+    const safeEdge = createOrderedWordBoundarySafety(sortedWords);
 
     const sortedCuts = [...sceneCuts]
       .map((c) => c.timestamp)
@@ -132,7 +141,9 @@ export class ShotBoundaryFusionService {
 
       // 1D: Terminal Punctuation Lookahead (Avoid trailing off mid-sentence)
       // Look ahead up to 2.0s for terminal punctuation (. ! ?)
-      const lookaheadWords = sortedWords.filter(
+      const lastSpokenWord = sortedWords.filter((w) => w.end <= finalSpokenWordEnd).at(-1);
+      const endingAlreadyComplete = lastSpokenWord && this.TERMINAL_PUNCTUATION_REGEX.test(lastSpokenWord.word.trim());
+      const lookaheadWords = endingAlreadyComplete ? [] : sortedWords.filter(
         (w) => w.start >= finalSpokenWordEnd && w.end - finalSpokenWordEnd <= 2.2
       );
 
@@ -200,7 +211,8 @@ export class ShotBoundaryFusionService {
         // This eliminates the awkward visual sliver of the previous camera shot.
         if (gapBeforeSpeech >= 0.1 && gapBeforeSpeech <= 1.2) {
           const durationWithCut = currentEnd - nearestPriorCut;
-          if (durationWithCut <= maxDur) {
+          const crossesPriorSpeech = sortedWords.some((w) => w.start < initialSpokenWordStart && w.end > nearestPriorCut!);
+          if (durationWithCut <= maxDur && !crossesPriorSpeech) {
             currentStart = Number(nearestPriorCut.toFixed(3));
             wasShotBoundarySnapped = true;
             startsOnCut = true;
@@ -218,7 +230,8 @@ export class ShotBoundaryFusionService {
         // This eliminates a flash frame of the subsequent camera shot.
         if (gapAfterSpeech >= 0.1 && gapAfterSpeech <= 0.8) {
           const durationWithCut = nearestPosteriorCut - currentStart;
-          if (durationWithCut <= maxDur && durationWithCut >= minDur) {
+          const crossesFollowingSpeech = sortedWords.some((w) => w.end > finalSpokenWordEnd && w.start < nearestPosteriorCut!);
+          if (durationWithCut <= maxDur && durationWithCut >= minDur && !crossesFollowingSpeech) {
             currentEnd = Number(nearestPosteriorCut.toFixed(3));
             wasShotBoundarySnapped = true;
             endsOnCut = true;
@@ -256,6 +269,7 @@ export class ShotBoundaryFusionService {
     // ──────────────────────────────────────────────────────────────────────────
     // STEP 4: DURATION ENFORCEMENT & SAFETY CLAMPING
     // ──────────────────────────────────────────────────────────────────────────
+    let wasWordBoundaryAdjusted = false;
     let finalDuration = currentEnd - currentStart;
 
     if (finalDuration < minDur) {
@@ -264,16 +278,67 @@ export class ShotBoundaryFusionService {
       const expandEnd = Math.min(totalVideoDuration, currentEnd + deficit);
       const remainingDeficit = minDur - (expandEnd - currentStart);
       const expandStart = Math.max(0, currentStart - remainingDeficit);
-      currentStart = Number(expandStart.toFixed(3));
-      currentEnd = Number(expandEnd.toFixed(3));
+      // Expanding by elapsed seconds can land inside a word and discard an
+      // otherwise usable candidate at final validation. Prefer the nearest
+      // complete-word edge inside the same duration limits. Narrative scoring
+      // is still invalidated by the caller when the spoken scope changes.
+      const safeEnds=safeEdge(currentStart)?[expandEnd,...sortedWords.map(w=>w.end)]
+        .filter(t=>t>=expandEnd&&t<=totalVideoDuration&&t-currentStart>=minDur&&t-currentStart<=maxDur&&safeEdge(t))
+        .sort((a,b)=>a-b):[];
+      const completeEnd=safeEnds.find(t=>t-expandEnd<=2.2&&sortedWords.some(w=>w.end===t&&this.TERMINAL_PUNCTUATION_REGEX.test(w.word.trim())));
+      const safeEnd=completeEnd??safeEnds[0];
+      const safeStart=safeEnd===undefined&&safeEdge(currentEnd)?[expandStart,...sortedWords.map(w=>w.start)]
+        .filter(t=>t>=0&&t<=currentStart&&currentEnd-t>=minDur&&currentEnd-t<=maxDur&&safeEdge(t))
+        .sort((a,b)=>b-a)[0]:undefined;
+      const beforeExpansion={start:currentStart,end:currentEnd};
+      currentStart = Number((safeEnd!==undefined?currentStart:safeStart??expandStart).toFixed(3));
+      currentEnd = Number((safeEnd??(safeStart!==undefined?currentEnd:expandEnd)).toFixed(3));
+      // Elapsed-duration padding must not newly stop inside an exactly
+      // word-covered recorded utterance. This is cut integrity, not semantic
+      // completeness. Never infer missing words from punctuation or a label.
+      const lexical=(value:string)=>value.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu,'');
+      const partials=segments.filter(segment=>Number.isFinite(segment.start)&&Number.isFinite(segment.end)&&segment.end>segment.start&&segment.start>=beforeExpansion.end&&segment.start<currentEnd&&segment.end>currentEnd);
+      const exact=partials.flatMap(segment=>{
+        if(typeof segment.text!=='string')return [];
+        const tokens=segment.text.trim().split(/\s+/).filter(Boolean);
+        const rows=sortedWords.filter(w=>w.start<segment.end&&w.end>segment.start);
+        if(!rows.length||tokens.length!==rows.length||!rows.every((w,i)=>w.start>=segment.start-.001001&&w.end<=segment.end+.001001&&lexical(w.word)!==''&&lexical(w.word)===lexical(tokens[i])))return [];
+        // A one-millisecond container/word endpoint mismatch with no remaining
+        // spoken words is not partial speech and must not alter the interval.
+        if(!rows.some(w=>w.start>=currentEnd&&w.end>currentEnd))return [];
+        return [rows.at(-1)!.end];
+      });
+      if(exact.length>0&&partials.length!==1){
+        // A valid companion cannot authenticate competing overlapping or
+        // malformed containers. Preserve no duration-admissible partial tail.
+        currentStart=beforeExpansion.start;currentEnd=beforeExpansion.end;
+        warnings.push('Competing recorded utterance coverage needs review. Reject this under-minimum proposal rather than selecting a convenient container.');
+      }else if(exact.length===1){
+        const wholeEnd=exact[0];
+        if(wholeEnd-currentStart<=maxDur&&wholeEnd<=totalVideoDuration&&safeEdge(wholeEnd)){
+          currentEnd=wholeEnd;
+          warnings.push('Minimum-duration expansion retained the whole exactly word-covered recorded utterance. Semantic completeness still needs review.');
+        }else{
+          currentStart=beforeExpansion.start;currentEnd=beforeExpansion.end;
+          warnings.push('No whole recorded utterance fits the unchanged duration limits. Reject this under-minimum proposal rather than padding partial speech.');
+        }
+      }
       finalDuration = currentEnd - currentStart;
-      warnings.push(`Expanded boundary by ${(deficit).toFixed(1)}s to fulfill minimum clip duration.`);
+      wasWordBoundaryAdjusted=safeEnd!==undefined||safeStart!==undefined;
+      if(finalDuration>=minDur)warnings.push(`Expanded boundary by ${(finalDuration-(minDur-deficit)).toFixed(1)}s to fulfill minimum clip duration.`);
     }
 
     if (finalDuration > maxDur) {
       // Need contraction to respect maximum short-form constraint
       const excess = finalDuration - maxDur;
-      currentEnd = Number((currentEnd - excess).toFixed(3));
+      const ceiling = currentStart + maxDur;
+      const safeEndWords = sortedWords.filter((w) => w.end <= ceiling && w.end - currentStart >= minDur &&
+        safeEdge(w.end));
+      const terminalEnds = safeEndWords.filter((w) => this.TERMINAL_PUNCTUATION_REGEX.test(w.word.trim()));
+      const chosen = terminalEnds.at(-1) ?? safeEndWords.at(-1);
+      currentEnd = Number((chosen?.end ?? ceiling).toFixed(3));
+      wasWordBoundaryAdjusted = Boolean(chosen);
+      endsOnCut = false;
       finalDuration = currentEnd - currentStart;
       warnings.push(`Clamped boundary by ${(excess).toFixed(1)}s to respect maximum clip duration.`);
     }
@@ -290,6 +355,19 @@ export class ShotBoundaryFusionService {
       finalDuration = currentEnd - currentStart;
     }
 
+    // Duration enforcement must not quietly reintroduce a partial spoken word.
+    // An impossible duration/word combination is rejected by the live caller.
+    const wordBoundarySafe = safeEdge(currentStart) && safeEdge(currentEnd);
+    const finalWords = sortedWords.filter((w) => w.start >= currentStart && w.end <= currentEnd);
+    if (sortedWords.length > 0) {
+      wasSentencePreserved = wordBoundarySafe && Boolean(finalWords.length &&
+        this.TERMINAL_PUNCTUATION_REGEX.test(finalWords[finalWords.length - 1].word.trim()));
+    }
+    if (!wordBoundarySafe) warnings.push('No word-safe boundary satisfies the selected duration; reject this candidate.');
+    startsOnCut = startsOnCut && nearestPriorCut === currentStart;
+    endsOnCut = endsOnCut && nearestPosteriorCut === currentEnd;
+    wasShotBoundarySnapped = startsOnCut || endsOnCut;
+
     return {
       start: currentStart,
       end: currentEnd,
@@ -301,6 +379,8 @@ export class ShotBoundaryFusionService {
         snappedEnd: currentEnd,
         wasShotBoundarySnapped,
         wasSentencePreserved,
+        wasWordBoundaryAdjusted,
+        wordBoundarySafe,
         leadingSilenceTrimmedSec,
         trailingSilenceTrimmedSec,
       },

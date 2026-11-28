@@ -59,7 +59,34 @@ export interface ContentOutput {
   position: number;
 }
 
+export type SelectionOutcomeState =
+  | 'source_processing'
+  | 'selection_pending'
+  | 'completed_empty'
+  | 'completed'
+  | 'failed'
+  | 'review_required'
+  | 'unavailable'
+  | 'unknown';
+
+export interface SelectionOutcomeStatus {
+  state: SelectionOutcomeState;
+  savedCount?: number;
+  code?: string | null;
+  message?: string | null;
+}
+
 export interface Project {
+  error_code?: string | null;
+  selection_outcome_status?: SelectionOutcomeStatus;
+  processing_run_token?:string|null;
+  automatic_export_capable?:boolean;
+  automatic_export_status?:{state:string;clipId?:string;renderStatus?:string};
+  core_selection_capable?:boolean;
+  core_selection_status?:{attemptId:string;state:string;selectionJobId?:string};
+  processing_failure?:{version?:number;stage?:string;code?:string;attemptId?:string;windowFailureSummary?:import('../../server/src/shared/transcriptionWindowFailureSummary').TranscriptionWindowFailureSummary}|null;
+  transcript_quality_status?: 'unverified' | 'needs_review' | null;
+  retention_policy?: import('../../server/src/shared/projectRetention').ProjectRetentionPolicy | null;
   id: string;
   user_id?: string;
   title: string;
@@ -159,6 +186,8 @@ export type ContentGenre =
   | 'motivation'
   | 'business_finance'
   | 'gaming'
+  | 'watch_party'
+  | 'streaming'
   | 'sports'
   | 'news_politics'
   | 'comedy_entertainment'
@@ -180,26 +209,32 @@ export interface GenreSuggestion {
   confidence: number; // 0.0 to 1.0
   reasons: string[];
   metrics: {
-    wpm: number;
-    ocrDensity: number;
-    faceCount: number;
-    sceneCutRatePerMin: number;
-    silenceRatio: number;
+    wpm: number | null;
+    ocrDensity: number | null;
+    faceCount: number | null;
+    sceneCutRatePerMin: number | null;
+    silenceRatio: number | null;
   };
 }
 
 export interface ClipPreferences {
+  layoutPolicy?: {defaultLayout:'auto'|'fit'|'fill';allowed:Array<'fit'|'fill'|'split'>};
+  framingDefaults?: {version:1;layout:'auto';autoReframe:boolean};
+  /** Spoken source language, not translation target. Omit/auto to detect. */
+  sourceLanguage?: string;
   genre: ContentGenre;
   genreSelectionMode: GenreSelectionMode;
   suggestedGenre?: ContentGenre;
   genreConfidence?: number;
   contentGoal: ContentGoal;
-  preferredDurations: 'auto' | '15-30' | '30-60' | '60-90';
+  preferredDurations: 'auto' | '0-30' | '15-30' | '30-60' | '60-90' | '60-120' | '120-180';
+  autoHookTitle?: boolean;
   aspectRatio: ClipAspectRatio;
   topicKeywords?: string[];
   customInstructions?: string;
   allowInteriorPauseCuts?: boolean;
   captionStyle?: CaptionStyle;
+  targetClipCount?: number;
   profileVersion: number;
 }
 
@@ -293,6 +328,9 @@ export type RenderJobStage =
   | 'failed';
 
 export interface RenderJob {
+  render_version?: number;
+  editor_version?: number;
+  admission_version?: number | null;
   id: string;
   clip_id: string;
   user_id: string;
@@ -309,6 +347,7 @@ export interface RenderJob {
 }
 
 export interface RenderedClip {
+  encoded_audio_review?: import('../../server/src/shared/encodedAudioReview').EncodedAudioReview | null;
   id: string;
   project_id: string;
   candidate_id?: string | null;
@@ -342,6 +381,13 @@ export interface RenderedClip {
   muted?: boolean;
   editor_version?: number;
   render_version?: number;
+  render_resolution?: string | null;
+  render_resolution_requested?: string | null;
+  render_resolution_effective?: string | null;
+  render_output_width?: number | null;
+  render_output_height?: number | null;
+  render_resolution_note?: string | null;
+  render_upscale_factor?: number | null;
   /** Editor-project version snapshot taken at render start; mismatch with the loaded project version marks the rendered download stale. */
   rendered_editor_version?: number | null;
   /** Editor-project updated_at captured at render start; a later project save marks the rendered download stale. */
@@ -359,6 +405,21 @@ export interface RenderedClip {
 
 /** Legacy styles plus the preset-gallery styles (see server/src/shared/captionPresets.ts). */
 export type CaptionStyle =
+  | 'word_cut'
+  | 'retro_3d'
+  | 'crossline'
+  | 'with_backdrop'
+  | 'glide'
+  | 'chip_background'
+  | 'vireo_prism_stamp'
+  | 'vireo_echo_slide'
+  | 'vireo_comic_punch'
+  | 'vireo_comic_default'
+  | 'vireo_comic_red_green'
+  | 'vireo_comic_violet_white'
+  | 'soft_cut'
+  | 'soft_build'
+  | 'typewriter'
   | 'clean'
   | 'bold'
   | 'minimal'
@@ -390,10 +451,12 @@ export type CaptionStyle =
 export type CaptionPosition = 'top' | 'center' | 'bottom';
 export type CaptionTimingMode = 'word' | 'segment';
 
-export type CropMode = 'center' | 'manual' | 'smart';
+export type CropMode = 'center' | 'manual' | 'smart' | 'fit' | 'fit_blur';
 export type ReframeLayoutMode = 'track' | 'split' | 'screencast' | 'blur';
 
 export interface CropConfig {
+  automaticLayoutCandidate?: 'review-v1';
+  layoutPolicy?: {defaultLayout:'auto'|'fit'|'fill';allowed:Array<'fit'|'fill'|'split'>};
   mode?: CropMode;
   layout_mode?: ReframeLayoutMode;
   /** Zoom factor for the crop window (1 = no zoom, >1 zoomed into the focus point). */
@@ -408,6 +471,8 @@ export interface CropConfig {
     speaker1X?: number;
     speaker2X?: number;
     dividerColor?: string;
+    fit?: 'cover' | 'contain';
+    dividerX?: number;
   };
   screencast?: {
     mode?: 'split_stacked' | 'circular_inset' | 'rounded_card_inset';
@@ -454,6 +519,12 @@ export interface OverlayConfig {
 }
 
 export const SAFE_FONT_FAMILIES = [
+  'Bungee',
+  'Bangers',
+  'Komika Axis',
+  'Figtree',
+  'JetBrains Mono',
+  'League Spartan',
   'Montserrat',
   'Inter',
   'Arial',
@@ -533,6 +604,7 @@ export interface TimedCaptionCue {
   tokens?: TimedCaptionToken[];
   position_x?: number;
   position_y?: number;
+  position_anchor?: 'center' | 'bottom';
   presetOverride?: CaptionPresetId;
   styleOverrides?: CaptionPresetOverrides;
 }
@@ -577,11 +649,11 @@ export interface PlatformFitDetail {
 
 export interface VireoClipScoreExplanation {
   overall_score: number;
-  hook_score: number;
-  standalone_score: number;
-  insight_score: number;
-  visual_activity_score: number;
-  audio_energy_score: number;
+  hook_score: number | null;
+  standalone_score: number | null;
+  insight_score: number | null;
+  visual_activity_score: number | null;
+  audio_energy_score: number | null;
   platform_fit_score: number;
   reasons: string[];
   platform_suitability: Record<string, PlatformFitDetail>;
@@ -755,6 +827,23 @@ export const EDITOR_TRACK_TYPES: readonly EditorTrackType[] = [
 
 export type EditorProjectStatus = 'draft' | 'rendering' | 'ready' | 'failed';
 
+export interface EditorSubjectTracker {
+  enabled: boolean;
+  /** 'scene' = this timeline item only; 'clip' = applied to every video item. */
+  scope: 'scene' | 'clip';
+  ref_time: number;
+  box: { x: number; y: number; w: number; h: number };
+  source_width: number;
+  source_height: number;
+  /** Tracked subject centre per sampled time (normalised 0-1). */
+  keyframes: Array<{ time: number; centerX: number; centerY: number }>;
+  /** Measured source-clock range. No hold beyond these samples. */
+  tracked_from?: number;
+  tracked_to?: number;
+  lost_before?: number | null;
+  lost_after?: number | null;
+}
+
 export interface EditorCanvasConfig {
   width: number;
   height: number;
@@ -763,6 +852,14 @@ export interface EditorCanvasConfig {
   duration: number;
   background_color: string;
   background_mode: 'color' | 'blur_source' | 'transparent';
+  /** Background panel: inset of the video from the canvas edges, percent of width (0-20). */
+  background_spacing?: number;
+  /** Background panel: rounded corner radius of the video in output px (0-120). */
+  background_corner_radius?: number;
+  /** Set only when the user explicitly picks in the Background panel. Fit defaults to blur unless this is 'color' (black included). */
+  background_user_choice?: 'blur' | 'color';
+  /** Fit shape in a 9:16 canvas: '4:3' band (default for new Fit) or 'full' frame. Overrides item.crop.band project-wide when set. */
+  fit_band?: '4:3' | 'full';
 }
 
 export interface EditorTransform {
@@ -945,6 +1042,11 @@ export interface EditorTextConfig {
   /** Marks the auto-generated opening hook/headline text item so the inspector
    * can surface hook-specific controls (duration, visibility, regenerate). */
   auto_headline?: boolean;
+  /** Explicit hook display choice; absent means preserve the legacy/manual edit. */
+  hook_display_mode?: 'hook_only' | 'hook_captions';
+  hook_style_linked?: boolean;
+  hook_intro_seconds?: number;
+  hook_caption_preset?: import('../../server/src/shared/captionPresets').RenderableCaptionPresetId;
 }
 
 export interface EditorCaptionItem {
@@ -1004,6 +1106,9 @@ export interface EditorAudioConfig {
 }
 
 export interface EditorTrackItem {
+  manual_source_crop?: import('../../server/src/shared/manualVideoPlacement').ManualSourceCrop;
+  manual_placement?: import('../../server/src/shared/manualVideoPlacement').ManualVideoPlacement;
+  automatic_framing?: {enabled:boolean;freeze_source_time?:number};
   id: string;
   track_id: string;
   type: EditorTrackType;
@@ -1015,8 +1120,22 @@ export interface EditorTrackItem {
   source_start: number;
   source_end: number;
   transform: EditorTransform;
+  /** Persisted framing choice shared by editor preview and export. */
+  layout_mode?: ReframeLayoutMode;
+  crop_config?: CropConfig;
+  /** Manual subject tracker (Tracker control). Times are source-file seconds. */
+  tracker?: EditorSubjectTracker;
+  /** User-accepted auto-plan context window for this scene (see server/src/shared/framingWindow.ts). */
+  framing_window?: import('../../server/src/shared/framingWindow').FramingWindow;
+  /** Multi-panel scene layout (Three/Four/ScreenShare/Gameplay): per-panel source crops. Target rects live in shared/panelLayouts. */
+  scene_layout_overrides?: import('../../server/src/shared/sceneLayoutOverrides').SceneLayoutOverride[];
+  panels?: { topFraction?: number; layout: 'split2' | 'three' | 'four' | 'screenshare' | 'gameplay' | 'watch_party' | 'streaming' | 'game_screen_first'; slots: Array<{ focusX: number; focusY: number; scale: number; sourceRect?: { x: number; y: number; w: number; h: number }; set?: boolean; auto?: 'track' }> };
   crop?: {
     mode: 'fit' | 'fill' | 'custom' | 'blur';
+    /** Fit/Blur shape in a 9:16 canvas: '4:3' band or 'full' frame (legacy when absent). */
+    band?: '4:3' | 'full';
+    /** What the user picked in the layout selector: Fit may be stored as mode 'blur' (blurred backdrop default), so remember the label. Dropped by any other crop writer. */
+    choice?: 'fit' | 'blur';
     focusX?: number;
     focusY?: number;
     /** Zoom factor for the crop window (1 = fill frame, >1 zoomed in). */
@@ -1052,6 +1171,8 @@ export interface EditorTrackItem {
 }
 
 export interface EditorTrack {
+  /** On-demand sparse caption accents. Changed caption text/timing suppresses them. */
+  caption_emoji?: {version:1;sourceSignature:string};
   id: string;
   type: EditorTrackType;
   name: string;
@@ -1101,6 +1222,7 @@ export const EDITOR_RESOURCE_LIMITS = {
 } as const;
 
 export const SAFE_EDITOR_FONTS = [
+  'Bangers',
   'Arial',
   'Inter',
   'Roboto',

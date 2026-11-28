@@ -1,3 +1,8 @@
+import type {MeasuredPanelChoice} from '../../../server/src/shared/measuredPanelChoice';
+import {resolveSceneLayoutItem} from '../../../server/src/shared/sceneLayoutOverrides';
+import {SceneLayoutMenu} from './SceneLayoutMenu';
+import {automaticLayoutRanges,type AutomaticLayoutRange} from '../../lib/automaticLayoutRanges';
+import {effectiveContentLayout, type ContentFramingDecision} from '../../../server/src/shared/contentFramingDecision';
 import React, { useRef, useState, useEffect, useCallback } from 'react';
 import {
   Scissors,
@@ -35,6 +40,8 @@ import {
 import { UpdateProjectOptions } from '../../hooks/useEditorProject';
 import { WaveformClip } from './WaveformClip';
 import { FilmstripClip } from './FilmstripClip';
+import { SceneLayoutBadge } from './SceneLayoutBadge';
+import { applyItemLayout, applySceneLayout, applyWholeClipLayout, readItemLayout } from '../../lib/itemLayout';
 import {
   collectSnapPoints,
   rulerXToTime,
@@ -43,6 +50,14 @@ import {
 import { computeSceneReorder, isReorderBlocked } from '../../utils/timelineReorder';
 
 interface TimelineProps {
+  automaticSceneRanges?: AutomaticLayoutRange[];
+  measuredPanelChoices?: MeasuredPanelChoice[];
+  getCurrentSourceVersion?:()=>string|undefined;
+  subjectSourceSize?: {width:number;height:number};
+  contentFramingDecision?: ContentFramingDecision | null;
+  persistedLayoutMode?: string | null;
+  /** Clip subject track (smart reframe keyframes, source seconds) used to seed ScreenShare/Gameplay panel framing. */
+  subjectKeyframes?: Array<{ time: number; centerX: number; centerY?: number }> | null;
   project: EditorProject;
   /** Source clip for this editor session; its window backs the audio waveform overlay. */
   clip?: RenderedClip | null;
@@ -73,6 +88,13 @@ interface TimelineProps {
 
 export const Timeline: React.FC<TimelineProps> = ({
   project,
+  contentFramingDecision = null,
+  persistedLayoutMode = null,
+  automaticSceneRanges = [],
+  measuredPanelChoices,
+  getCurrentSourceVersion,
+  subjectSourceSize,
+  subjectKeyframes = null,
   clip,
   sourceVideoUrl,
   playhead,
@@ -94,6 +116,7 @@ export const Timeline: React.FC<TimelineProps> = ({
   isCollapsed = false,
   onToggleCollapse,
 }) => {
+  const [sceneMenu,setSceneMenu]=useState<{itemId:string;start:number;end:number;anchor:DOMRect}|null>(null);
   // Zoom: pixels per second (min 20px, max 240px)
   const [pixelsPerSec, setPixelsPerSec] = useState<number>(60);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -479,9 +502,9 @@ export const Timeline: React.FC<TimelineProps> = ({
           Left: [📹 Hide timeline] | [⬚] [🔗] [🗑️] [✂️] [📋]
           Center: [⏮] [▶] [⏭] 01:07.03 / 02:23.08
           Right: [🔍-] [====O====] [🔍+] [⤢] */}
-      <div className="grid grid-cols-[1fr_auto_1fr] items-center gap-2 px-3 py-1.5 bg-vc-surface1 border-b border-white/[0.07] text-xs">
+      <div className="vc-timeline-toolbar grid grid-cols-[1fr_auto_1fr] max-md:flex short:flex max-md:flex-wrap short:flex-wrap max-md:justify-center short:justify-center items-center gap-2 px-3 py-1.5 bg-vc-surface1 border-b border-white/[0.07] text-xs">
         {/* Left: edit actions */}
-        <div className="flex items-center gap-1.5 justify-self-start min-w-0 overflow-x-auto no-scrollbar">
+        <div className="flex items-center gap-1.5 justify-self-start min-w-0 overflow-x-auto no-scrollbar max-md:w-full short:w-full">
           {/* Hide timeline toggle button matching Opus */}
           {onToggleCollapse && (
             <button
@@ -610,10 +633,10 @@ export const Timeline: React.FC<TimelineProps> = ({
         </div>
 
         {/* Center: shared transport (play/pause, stepping, timecode, settings) */}
-        <div className="justify-self-center">{transportSlot}</div>
+        <div className="justify-self-center max-md:order-3 short:order-3">{transportSlot}</div>
 
         {/* Right: zoom & collapse */}
-        <div className="flex items-center gap-2.5 justify-self-end min-w-0">
+        <div className="flex items-center gap-2.5 justify-self-end min-w-0 max-md:order-2 short:order-2 max-md:w-full short:w-full max-md:justify-center short:justify-center">
           <button
             type="button"
             onClick={() => setPixelsPerSec((p) => Math.max(20, p - 20))}
@@ -689,6 +712,7 @@ export const Timeline: React.FC<TimelineProps> = ({
             {/* RULER */}
             <div
               ref={rulerRef}
+              aria-label="Timeline ruler"
               onClick={handleRulerClick}
               className="h-7 border-b border-white/[0.07] bg-vc-surface1/80 sticky top-0 z-30 cursor-pointer overflow-hidden relative"
             >
@@ -797,31 +821,31 @@ export const Timeline: React.FC<TimelineProps> = ({
                         type="button"
                         onClick={() => toggleTrackProperty(track.id, 'muted')}
                         title={track.muted ? 'Unmute Track' : 'Mute Track'}
-                        className={`p-0.5 rounded hover:bg-neutral-800 transition ${
+                        className={`p-0.5 max-md:p-2 short:p-2 rounded hover:bg-neutral-800 transition ${
                           track.muted ? 'text-red-400' : 'text-neutral-400 hover:text-white'
                         }`}
                       >
-                        {track.muted ? <VolumeX className="w-2.5 h-2.5" /> : <Volume2 className="w-2.5 h-2.5" />}
+                        {track.muted ? <VolumeX className="w-2.5 h-2.5 max-md:w-4 short:w-4 max-md:h-4 short:h-4" /> : <Volume2 className="w-2.5 h-2.5 max-md:w-4 short:w-4 max-md:h-4 short:h-4" />}
                       </button>
                       <button
                         type="button"
                         onClick={() => toggleTrackProperty(track.id, 'locked')}
                         title={track.locked ? 'Unlock Track' : 'Lock Track'}
-                        className={`p-0.5 rounded hover:bg-neutral-800 transition ${
+                        className={`p-0.5 max-md:p-2 short:p-2 rounded hover:bg-neutral-800 transition ${
                           track.locked ? 'text-amber-400' : 'text-neutral-400 hover:text-white'
                         }`}
                       >
-                        {track.locked ? <Lock className="w-2.5 h-2.5" /> : <Unlock className="w-2.5 h-2.5" />}
+                        {track.locked ? <Lock className="w-2.5 h-2.5 max-md:w-4 short:w-4 max-md:h-4 short:h-4" /> : <Unlock className="w-2.5 h-2.5 max-md:w-4 short:w-4 max-md:h-4 short:h-4" />}
                       </button>
                       <button
                         type="button"
                         onClick={() => toggleTrackProperty(track.id, 'hidden')}
                         title={track.hidden ? 'Show Track' : 'Hide Track'}
-                        className={`p-0.5 rounded hover:bg-neutral-800 transition ${
+                        className={`p-0.5 max-md:p-2 short:p-2 rounded hover:bg-neutral-800 transition ${
                           track.hidden ? 'text-neutral-500' : 'text-neutral-400 hover:text-white'
                         }`}
                       >
-                        {track.hidden ? <EyeOff className="w-2.5 h-2.5" /> : <Eye className="w-2.5 h-2.5" />}
+                        {track.hidden ? <EyeOff className="w-2.5 h-2.5 max-md:w-4 short:w-4 max-md:h-4 short:h-4" /> : <Eye className="w-2.5 h-2.5 max-md:w-4 short:w-4 max-md:h-4 short:h-4" />}
                       </button>
                     </div>
                   </div>
@@ -834,7 +858,7 @@ export const Timeline: React.FC<TimelineProps> = ({
                         title="Add intro"
                         aria-label="Add intro"
                         onClick={(e) => { e.stopPropagation(); onAddIntroOutro('intro'); }}
-                        className="absolute left-2 top-1/2 -translate-y-1/2 z-30 w-8 h-8 rounded-lg bg-vc-surface2 hover:bg-[#242424] border border-white/[0.08] hover:border-white/20 text-neutral-400 hover:text-white flex items-center justify-center transition shadow-sm"
+                        className="absolute left-2 top-1/2 -translate-y-1/2 z-30 w-8 h-8 max-md:w-10 short:w-10 max-md:h-10 short:h-10 rounded-lg bg-vc-surface2 hover:bg-[#242424] border border-white/[0.08] hover:border-white/20 text-neutral-400 hover:text-white flex items-center justify-center transition shadow-sm"
                       >
                         <Plus className="w-4 h-4" />
                       </button>
@@ -844,7 +868,7 @@ export const Timeline: React.FC<TimelineProps> = ({
                         aria-label="Add outro"
                         onClick={(e) => { e.stopPropagation(); onAddIntroOutro('outro'); }}
                         style={{ left: `${TRACK_INSET_LEFT + duration * pixelsPerSec + 10}px` }}
-                        className="absolute top-1/2 -translate-y-1/2 z-30 w-8 h-8 rounded-lg bg-vc-surface2 hover:bg-[#242424] border border-white/[0.08] hover:border-white/20 text-neutral-400 hover:text-white flex items-center justify-center transition shadow-sm"
+                        className="absolute top-1/2 -translate-y-1/2 z-30 w-8 h-8 max-md:w-10 short:w-10 max-md:h-10 short:h-10 rounded-lg bg-vc-surface2 hover:bg-[#242424] border border-white/[0.08] hover:border-white/20 text-neutral-400 hover:text-white flex items-center justify-center transition shadow-sm"
                       >
                         <Plus className="w-4 h-4" />
                       </button>
@@ -900,6 +924,7 @@ export const Timeline: React.FC<TimelineProps> = ({
                       isPrimaryClipItem(item) &&
                       item.source_end > item.source_start;
                     const showFilmstrip = track.type === 'VIDEO' && isClipSource;
+                    const autoRanges = showFilmstrip && track.id===project.tracks.find(t=>t.type==='VIDEO'&&!t.hidden)?.id ? automaticLayoutRanges(item,automaticSceneRanges,project.canvas.aspect_ratio) : [];
                     const showAudioWave = track.type === 'AUDIO' && isClipSource && !item.muted;
                     // Uploaded music / SFX clips: draw their own cached asset waveform.
                     const showAssetWave =
@@ -962,13 +987,25 @@ export const Timeline: React.FC<TimelineProps> = ({
                           />
                         )}
 
-                        {/* Floating Fill layout badge at top-left matching Opus.pro */}
-                        {showFilmstrip && (
-                          <div className="absolute left-2.5 top-1.5 z-20 pointer-events-none">
-                            <span className="px-1.5 py-0.5 rounded bg-black/60 backdrop-blur-md text-[10px] font-medium text-white shadow">
-                              Fill
-                            </span>
+                        {autoRanges.map((range,n)=>(
+                          <div key={n} data-testid="automatic-scene-range" title={`${range.label}${range.review ? ' - review side context' : ''}: ${range.start.toFixed(2)}-${range.end.toFixed(2)}s (source scene range, not an edit boundary)`}
+                            className={`absolute top-0 bottom-0 border-l border-white/60 pointer-events-none ${playhead>=range.start&&playhead<range.end ? 'bg-violet-500/15' : ''}`}
+                            style={{left:`${(range.start-item.timeline_start)*pixelsPerSec}px`,width:`${(range.end-range.start)*pixelsPerSec}px`}}>
+                            <button type="button" data-testid="scene-layout-range-button" title={`Change this scene only: ${range.start.toFixed(2)}-${range.end.toFixed(2)}s`} disabled={Boolean(track.locked||item.locked)} onPointerDown={e=>e.stopPropagation()} onClick={e=>{e.stopPropagation();onPlayheadChange(range.start);setSceneMenu({itemId:item.id,start:range.sourceStart!,end:range.sourceEnd!,anchor:e.currentTarget.getBoundingClientRect()})}} className="absolute bottom-1 left-1 right-1 truncate pointer-events-auto cursor-pointer rounded bg-black/80 px-1.5 py-0.5 text-[10px] font-medium text-white">{range.label}{range.review ? ' · Review' : ''} ▾</button>
                           </div>
+                        ))}
+                        {/* Item-level override menu stays separate from automatic range indicators. */}
+                        {showFilmstrip && track.type === 'VIDEO' && autoRanges.length===0 && (
+                          <SceneLayoutBadge
+                            autoAvailable={true}
+                            title={autoRanges.length ? 'Override layout for this entire video item' : undefined}
+                            label={autoRanges.length ? 'Auto scenes' : readItemLayout(item)==='auto' ? 'Auto Fit · Review' : item.framing_window !== undefined ? 'Context window' : (item as any).panels ? ({ three: 'Three', four: 'Four', screenshare: 'ScreenShare', gameplay: 'Gameplay', watch_party:'Watch Party', streaming:'Streaming', game_screen_first:'Game screen first', split2: 'Split' } as any)[(item as any).panels.layout] : effectiveContentLayout(item,contentFramingDecision,persistedLayoutMode) === 'split' ? 'Split' : effectiveContentLayout(item,contentFramingDecision,persistedLayoutMode) === 'screencast' ? 'Screen + Cam' : effectiveContentLayout(item,contentFramingDecision,persistedLayoutMode) === 'blur' ? 'Blur' : item.crop && readItemLayout(item) === 'fit' ? 'Fit' : item.crop?.mode === 'blur' ? 'Blur' : 'Fill'}
+                            current={autoRanges.length ? 'auto' : readItemLayout(item)}
+                            onPick={(layout) => {
+                              onCommitProject?.(project);
+                              onUpdateProject(applyItemLayout(project, item.id, layout, subjectKeyframes,subjectSourceSize,measuredPanelChoices,getCurrentSourceVersion?.()), { recordHistory: true, markAsDirty: true });
+                            }}
+                          />
                         )}
 
                         {/* Full-height audio waveform for dialogue audio-track clips */}
@@ -1137,6 +1174,7 @@ export const Timeline: React.FC<TimelineProps> = ({
           </div>
         </div>
       </div>
+      {sceneMenu && <SceneLayoutMenu autoAvailable scopeTitle="Layout for this scene only" anchor={sceneMenu.anchor} current={readItemLayout(resolveSceneLayoutItem(project.tracks.flatMap(t=>t.items).find(i=>i.id===sceneMenu.itemId)!, (sceneMenu.start+sceneMenu.end)/2))} onClose={()=>setSceneMenu(null)} onPick={layout=>{onCommitProject?.(project);onUpdateProject(applySceneLayout(project,sceneMenu.itemId,sceneMenu.start,sceneMenu.end,layout,subjectKeyframes,subjectSourceSize,measuredPanelChoices,getCurrentSourceVersion?.()),{recordHistory:true,markAsDirty:true})}} onPickWholeClip={layout=>{onCommitProject?.(project);onUpdateProject(applyWholeClipLayout(project,layout,subjectKeyframes,subjectSourceSize,measuredPanelChoices,getCurrentSourceVersion?.()),{recordHistory:true,markAsDirty:true})}}/>}
     </div>
   );
 };

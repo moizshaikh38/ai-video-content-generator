@@ -477,9 +477,12 @@ export const NewProjectPage: React.FC = () => {
   const goalLabel = GOAL_OPTIONS.find((g) => g.id === clipPreferences.contentGoal)?.label || '';
   const durationLabel = DURATION_OPTIONS.find((d) => d.id === clipPreferences.preferredDurations)?.label || '';
   const previewGenre = clipPreferences.genreSelectionMode === 'auto' ? 'auto' : clipPreferences.genre;
+  const derivedGenreLayout = getGenreLayoutMode(clipPreferences.genre);
   const previewLayout = clipPreferences.genreSelectionMode === 'auto'
     ? 'face_track' as const
-    : (getGenreLayoutMode(clipPreferences.genre)) as any;
+    : clipPreferences.genre === 'gaming' && clipPreferences.aspectRatio === '9:16' ? 'gameplay' as const
+    : derivedGenreLayout === 'track' ? 'face_track' as const
+    : derivedGenreLayout;
   const previewThumbnail = (probe.status === 'ok' && probe.thumbnail) || (ytId ? `https://img.youtube.com/vi/${ytId}/hqdefault.jpg` : null);
 
   const sourceSummary = () => {

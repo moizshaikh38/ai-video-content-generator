@@ -1,3 +1,4 @@
+import {unverifiedMultimodalSignals} from '../shared/multimodalSignalEvidence.js';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
@@ -22,10 +23,13 @@ describe('Phase A & C — Genre Intelligence & Scoring Verification', () => {
     'motivation',
     'business_finance',
     'gaming',
+    'watch_party',
+    'streaming',
     'sports',
     'news_politics',
     'comedy_entertainment',
     'storytelling',
+    'documentary',
     'product_marketing',
     'general',
   ];
@@ -34,9 +38,9 @@ describe('Phase A & C — Genre Intelligence & Scoring Verification', () => {
   // 1. Registry Integrity & Scoring Weights Sum to 1.0
   // ─────────────────────────────────────────────────────────────
   describe('1. Genre Registry & Safeguards', () => {
-    it('defines all 12 canonical genres with valid configuration', () => {
+    it('defines the exact current canonical genre set with valid configuration', () => {
       const registered = Object.keys(GenreIntelligenceService.GENRE_PROFILES) as ContentGenre[];
-      assert.equal(registered.length, 12, 'Should define exactly 12 canonical genres');
+      assert.deepEqual([...registered].sort(), [...EXPECTED_GENRES].sort(), 'Canonical genre additions/removals need deliberate fixture review');
 
       for (const g of EXPECTED_GENRES) {
         const profile = GenreIntelligenceService.GENRE_PROFILES[g];
@@ -273,12 +277,15 @@ describe('Phase A & C — Genre Intelligence & Scoring Verification', () => {
         },
       };
 
+      // This synthetic measurement fixture deliberately supplies successful
+      // extraction receipts. Legacy numeric values alone are no longer enough.
+      const fixtureEvidence=unverifiedMultimodalSignals();for(const receipt of Object.values(fixtureEvidence)){receipt.status='completed';receipt.method='declared-synthetic-test-fixture';}
       const highEnergyScore = MultimodalScoringService.scoreCandidate({
         start_seconds: 10,
         end_seconds: 35,
         title: 'High energy candidate',
         hook: 'This changes everything we know about artificial intelligence!',
-        timeline: highEnergyTimeline,
+        timeline: {...highEnergyTimeline,signal_evidence:fixtureEvidence},
         genreProfile: GenreIntelligenceService.getGenreProfile('podcast_interview'),
         contentGoal: 'shareable_moments',
       });
@@ -327,7 +334,7 @@ describe('Phase A & C — Genre Intelligence & Scoring Verification', () => {
         end_seconds: 35,
         title: 'Low energy candidate',
         hook: 'Quiet whisper hook',
-        timeline: lowEnergyTimeline,
+        timeline: {...lowEnergyTimeline,signal_evidence:fixtureEvidence},
         genreProfile: GenreIntelligenceService.getGenreProfile('podcast_interview'),
         contentGoal: 'shareable_moments',
       });
@@ -358,8 +365,8 @@ describe('Phase A & C — Genre Intelligence & Scoring Verification', () => {
 
       // Check explainability reasons
       assert.ok(
-        highEnergyScore.explanation.reasons.some((r) => /audio energy/i.test(r)),
-        'Score explanation must include audio energy breakdown'
+        highEnergyScore.explanation.reasons.some((r) => /audio-volume-derived/i.test(r)),
+        'Score explanation must disclose the audio-volume-derived heuristic'
       );
     });
   });
@@ -402,11 +409,12 @@ describe('Phase A & C — Genre Intelligence & Scoring Verification', () => {
 
       const timeline: MultimodalTimeline = {
         project_id: 'test_markers',
+        signal_evidence:{sceneCuts:{status:'completed',method:'fixture',scope:'whole-source'},silence:{status:'not-run',method:'fixture'},faces:{status:'not-run',method:'fixture'},audioVolume:{status:'not-run',method:'fixture'}},
         duration_seconds: 60,
         scene_cuts: [{ timestamp: 5.2, score: 0.9 }],
         silence_intervals: [],
         face_intervals: [],
-        segments: [],
+        segments: [{start:0,end:15,visual_activity_score:85} as any],
         keyframes: [
           {
             timestamp: 6.0,
@@ -420,7 +428,7 @@ describe('Phase A & C — Genre Intelligence & Scoring Verification', () => {
           average_visual_activity: 85,
           silence_ratio: 0,
           face_presence_ratio: 1,
-          ocr_status: 'completed',
+          ocr_status: 'detected',
         },
       };
 
@@ -431,7 +439,7 @@ describe('Phase A & C — Genre Intelligence & Scoring Verification', () => {
         'Transcript should include inline scene cut marker'
       );
       assert.ok(
-        formatted.includes('[HIGH_VISUAL]'),
+        formatted.includes('[HIGH_CUT_ACTIVITY]'),
         'Transcript should include visual activity marker'
       );
       assert.ok(

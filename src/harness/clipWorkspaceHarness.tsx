@@ -29,6 +29,14 @@ const mockCandidate: any = {
   updated_at: new Date().toISOString(),
 };
 
+if(new URLSearchParams(window.location.search).get('fallback')==='1'){
+ Object.assign(mockCandidate,{start_seconds:0,end_seconds:8,duration_seconds:8,category:'insight',title:'Short transcript span for review',hook:'',reason:'Available short transcript-span fallback because no clip proposals were returned. Story quality and ranking are unverified.',engagement_score:0,metadata:{ranking_status:'unranked',selection_origin:'short-source-fallback',narrative_evidence_status:'unreviewed',vireo_score:null,explanation:null}});
+}
+
+if(new URLSearchParams(window.location.search).get('evidence')==='missing'){
+ Object.assign(mockCandidate,{start_seconds:0,end_seconds:8,duration_seconds:8,title:'Provider proposal with incomplete signals',hook:'',engagement_score:80,metadata:{ranking_status:'heuristic',selection_origin:'provider-proposal',vireo_score:80,explanation:{hook_score:80,standalone_score:null,insight_score:null,visual_activity_score:null,audio_energy_score:null,platform_fit_score:85,reasons:['Some visual/audio inputs are missing, partial or unverified. Unmeasured score dimensions are omitted from the weighted score.'],platform_suitability:{}}}});
+}
+
 const mockTranscript: any = {
   id: 't-1',
   project_id: 'harness-project',
@@ -52,7 +60,8 @@ const mockTranscript: any = {
 (clipService as any).findMoments = async () => [];
 (clipService as any).analyzeClips = async () => ({ candidates: [mockCandidate] });
 (clipService as any).updateClipCandidateStatus = async () => mockCandidate;
-(clipRenderService as any).getProjectClips = async () => [];
+if(new URLSearchParams(location.search).get('fallback')==='1')mockCandidate.metadata.selection_review_context={version:1,source_duration_seconds:8,requested_duration_seconds:{min:15,max:30}};
+(clipRenderService as any).getProjectClips = async () => new URLSearchParams(location.search).get('ready')==='1'?[{id:'ready-1',project_id:'harness-project',candidate_id:mockCandidate.id,start_seconds:0,end_seconds:8,duration_seconds:8,render_status:'ready',aspect_ratio:'9:16',caption_style:'vireo_comic_default',caption_enabled:true,title:'Review output'}]:[];
 
 function Harness() {
   useEffect(() => {

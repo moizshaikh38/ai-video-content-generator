@@ -9,6 +9,7 @@ import {
 } from 'lucide-react';
 import { ClipCandidate, VireoClipScoreExplanation } from '../../types';
 import { GENRE_OPTIONS, GOAL_OPTIONS } from './ClipPreferencesControl';
+import { GenreEvidenceBadge } from './GenreEvidenceBadge';
 
 export interface WhyThisClipSectionProps {
   candidate: ClipCandidate;
@@ -23,14 +24,13 @@ export const WhyThisClipSection: React.FC<WhyThisClipSectionProps> = ({
 }) => {
   const [isExpanded, setIsExpanded] = useState(defaultExpanded);
 
-  const explanation = candidate.metadata?.explanation as VireoClipScoreExplanation | undefined;
+  const explanation = candidate.metadata?.ranking_status==='unranked' ? undefined : candidate.metadata?.explanation as VireoClipScoreExplanation | undefined;
   const wasSnapped = Boolean(candidate.metadata?.was_snapped);
+  const unranked=candidate.metadata?.ranking_status==='unranked';
 
   // Genre badge resolution
   const genreId = candidate.genre || candidate.metadata?.genre;
   const matchedGenre = GENRE_OPTIONS.find((g) => g.id === genreId);
-  const suggestedGenre = candidate.metadata?.suggested_genre;
-  const genreConfidence = candidate.metadata?.genre_confidence;
 
   // Content goal badge resolution
   const goalId = candidate.content_goal || candidate.metadata?.content_goal;
@@ -49,16 +49,7 @@ export const WhyThisClipSection: React.FC<WhyThisClipSectionProps> = ({
             </span>
           )}
 
-          {/* AI Auto-Detected Genre Indicator */}
-          {suggestedGenre && (
-            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-white/[0.08] text-[10px] font-mono text-zinc-200">
-              <Sparkles className="size-2.5" />
-              <span>
-                AI: {suggestedGenre}
-                {typeof genreConfidence === 'number' && ` (${Math.round(genreConfidence * 100)}%)`}
-              </span>
-            </span>
-          )}
+          <GenreEvidenceBadge metadata={candidate.metadata} />
 
           {/* Content Goal Badge */}
           {matchedGoal && (
@@ -120,11 +111,11 @@ export const WhyThisClipSection: React.FC<WhyThisClipSectionProps> = ({
                 </div>
                 <div className="p-1.5 rounded-lg bg-white/[0.03] ">
                   <span className="text-vc-text-secondary block text-[9px]">Visual</span>
-                  <span className="font-bold text-vc-text-primary">{explanation.visual_activity_score}</span>
+                  <span className="font-bold text-vc-text-primary">{explanation.visual_activity_score ?? '-'}</span>
                 </div>
                 <div className="p-1.5 rounded-lg bg-white/[0.03] ">
                   <span className="text-vc-text-secondary block text-[9px]">Audio</span>
-                  <span className="font-bold text-zinc-200">{explanation.audio_energy_score}</span>
+                  <span className="font-bold text-zinc-200">{explanation.audio_energy_score ?? '-'}</span>
                 </div>
                 <div className="p-1.5 rounded-lg bg-white/[0.03] ">
                   <span className="text-vc-text-secondary block text-[9px]">Platform Fit</span>
@@ -139,7 +130,7 @@ export const WhyThisClipSection: React.FC<WhyThisClipSectionProps> = ({
             <div className="space-y-1">
               <span className="text-[10px] font-mono uppercase tracking-wider text-vc-text-secondary flex items-center gap-1">
                 <Lightbulb className="size-3 text-zinc-200" />
-                <span>Editorial Justification</span>
+                <span>{unranked?'Original Proposal Reason (unreviewed)':'Proposal Reason'}</span>
               </span>
               <ul className="space-y-1 pt-0.5">
                 {explanation.reasons.map((r, i) => (
@@ -154,11 +145,12 @@ export const WhyThisClipSection: React.FC<WhyThisClipSectionProps> = ({
             <div className="space-y-1">
               <span className="text-[10px] font-mono uppercase tracking-wider text-vc-text-secondary flex items-center gap-1">
                 <Lightbulb className="size-3 text-zinc-200" />
-                <span>Editorial Justification</span>
+                <span>{unranked?'Original Proposal Reason (unreviewed)':'Proposal Reason'}</span>
               </span>
               <p className="text-zinc-200 text-[11px] leading-relaxed pt-0.5">
                 {candidate.reason}
               </p>
+              {unranked&&<p className="text-amber-200 text-[11px] leading-relaxed">This reason describes the original proposal, not a verified review of the final clip. Watch the opening, ending and context before exporting.</p>}
             </div>
           ) : null}
 
@@ -167,7 +159,7 @@ export const WhyThisClipSection: React.FC<WhyThisClipSectionProps> = ({
             <div className="flex items-center gap-1.5 p-2 rounded-lg bg-emerald-500/10 text-[11px] text-emerald-200">
               <Sparkles className="size-3 text-emerald-400 shrink-0" />
               <span>
-                <strong>Cold Open Inversion:</strong> A {candidate.cold_open.duration_seconds.toFixed(1)}s teaser punchline is spliced to the front (0:00) as a viral hook before narrative setup.
+                <strong>Cold Open Inversion:</strong> A {candidate.cold_open.duration_seconds.toFixed(1)}s teaser punchline is spliced to the front (0:00) before the main interval. Review the transition and context; a teaser is not proof of hook quality.
               </span>
             </div>
           )}
@@ -176,7 +168,7 @@ export const WhyThisClipSection: React.FC<WhyThisClipSectionProps> = ({
           {wasSnapped && (
             <div className="flex items-center gap-1.5 p-2 rounded-lg bg-amber-500/10 text-[11px] text-amber-200">
               <CheckCircle2 className="size-3 text-amber-400 shrink-0" />
-              <span>Snapped to clean word & conversational pause boundaries (no mid-sentence cuts).</span>
+              <span>Timing was adjusted using transcript word and pause signals. A word-safe boundary does not verify a complete sentence, complete thought or natural ending.</span>
             </div>
           )}
 

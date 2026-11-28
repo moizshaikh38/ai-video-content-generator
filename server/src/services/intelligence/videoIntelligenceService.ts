@@ -1,10 +1,11 @@
+import {workLifecycle} from '../queue/workLifecycle.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import ffmpeg from 'fluent-ffmpeg';
-import ffmpegStatic from 'ffmpeg-static';
 // @ts-ignore
 import ffprobeStatic from 'ffprobe-static';
+import { getRenderFfmpeg } from '../../utils/drawtextFfmpeg.js';
 import { config } from '../../config/index.js';
 import { logger } from '../../utils/logger.js';
 import {
@@ -27,13 +28,15 @@ import { VideoSceneService } from '../multimodal/videoSceneService.js';
 import { AudioFeatureService } from '../multimodal/audioFeatureService.js';
 import { FaceFeatureService } from '../multimodal/faceFeatureService.js';
 import { OpenRouterTranscriptionProvider } from '../transcription/openRouterTranscriptionProvider.js';
+import { assertStandaloneTranscriptionAllowed } from '../transcription/tierTranscriptionPolicy.js';
 import { GroqTranscriptionProvider } from '../transcription/groqTranscriptionProvider.js';
 import { HighlightFusionService } from './highlightFusionService.js';
 import { extractAudioFromVideo } from '../audioExtractionService.js';
 
-if (ffmpegStatic) {
-  ffmpeg.setFfmpegPath(ffmpegStatic as unknown as string);
-}
+// fluent-ffmpeg's setFfmpegPath writes a process-wide module cache; use the
+// shared drawtext-aware resolution so import order cannot leave the render
+// paths on the drawtext-lacking bundled binary.
+ffmpeg.setFfmpegPath(getRenderFfmpeg());
 const probeBinary = (ffprobeStatic as any)?.path || (ffprobeStatic as any)?.default?.path || ffprobeStatic;
 if (probeBinary && typeof probeBinary === 'string') {
   ffmpeg.setFfprobePath(probeBinary);
@@ -279,7 +282,7 @@ export class VideoIntelligenceService {
 
     // Automatic worker heartbeat renewal (every 60 seconds in production, configurable for testing)
     const heartbeatIntervalMs = options.heartbeatIntervalMs || 60_000;
-    const heartbeatTimer = setInterval(async () => {
+    const heartbeatTimer = setInterval(() => {void workLifecycle.run('intelligence-heartbeat',async()=>{
       try {
         const renewed = await VideoIntelligenceRepository.renewLease(
           jobRecord.id,
@@ -295,7 +298,7 @@ export class VideoIntelligenceService {
       } catch (hbErr: any) {
         logger.warn(`[VideoIntelligenceService] Heartbeat renewal error: ${hbErr.message}`);
       }
-    }, heartbeatIntervalMs);
+    }).catch(error=>logger.warn('Heartbeat stopped before admission',{error:String(error)}));}, heartbeatIntervalMs);
     heartbeatTimer.unref?.();
 
     // Step 5: Execute Single-Pass Intelligence Analysis
@@ -325,6 +328,9 @@ export class VideoIntelligenceService {
 
         // If no existing transcript provided, transcribe audio
         if (!audioResult.transcriptText) {
+          // Outside the legacy catch: never silently skip this policy failure
+          // and mark a transcript-less intelligence result complete.
+          assertStandaloneTranscriptionAllowed(config.tieredTranscriptionEnabled);
           try {
             const extracted = await extractAudioFromVideo(videoPath, 'source.mp4', {
               durationHintSec: metadata.durationSeconds,
@@ -353,6 +359,8 @@ export class VideoIntelligenceService {
               extracted.cleanup();
             }
           } catch (trErr: any) {
+            if(trErr?.code==='NO_AUDIO_STREAM')throw trErr;
+            if(['WORK_CANCELLED','PROCESS_STOP_UNVERIFIED','SUPERVISION_UNAVAILABLE'].includes(trErr?.code))throw trErr;
             logger.warn(`[VideoIntelligenceService] Audio transcription fallback: ${trErr.message}`);
           }
         }
@@ -524,6 +532,12 @@ export class VideoIntelligenceService {
         throw err;
       }
       logger.error(`[VideoIntelligenceService] Job ${jobRecord.id} failed: ${err.message}`);
+      if(['WORK_CANCELLED','PROCESS_STOP_UNVERIFIED','SUPERVISION_UNAVAILABLE'].includes(err?.code)){
+        // Failure bookkeeping must not replace missing-exit-proof with a DB
+        // exception that an outer optional-intelligence fallback might swallow.
+        await VideoIntelligenceRepository.markFailed(jobRecord.id,userId,err.message,{workerId,leaseToken}).catch((failure:any)=>logger.warn('Could not record lifecycle failure',{jobId:jobRecord.id,error:failure.message}));
+        throw err;
+      }
       await VideoIntelligenceRepository.markFailed(jobRecord.id, userId, err.message, { workerId, leaseToken });
       throw err;
     } finally {

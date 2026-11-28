@@ -1,3 +1,4 @@
+import {freshPresetTypography} from '../../server/src/shared/freshPresetTypography';
 /**
  * Frontend entry point for the caption preset system. The definitions live in
  * server/src/shared/captionPresets.ts so the gallery, the editor preview and the
@@ -31,7 +32,12 @@ export function editorCaptionToPresetOverrides(
   if (caption.font_size !== undefined) o.fontSize = caption.font_size;
   if (caption.font_weight !== undefined) {
     const w = caption.font_weight;
-    o.bold = w === 'regular' ? false : w === 'bold' || w === 'black' ? true : Number(w) >= 700;
+    const presetId = getEditorCaptionPresetId(caption);
+    const preset = presetId ? resolveCaptionPreset(presetId) : null;
+    // Equivalent numeric weights must preserve a preset's bound static face (600/800).
+    o.bold = typeof w === 'number' && preset && w === preset.fontWeight
+      ? preset.bold
+      : w === 'regular' ? false : w === 'bold' || w === 'black' ? true : Number(w) >= 700;
   }
   if (caption.uppercase !== undefined) o.uppercase = caption.uppercase;
   if (caption.letter_spacing !== undefined) o.letterSpacing = caption.letter_spacing;
@@ -96,15 +102,46 @@ export function applyPresetToEditorCaption(
   presetId: RenderableCaptionPresetId
 ): EditorCaptionItem {
   const p = CAPTION_PRESETS[presetId];
+  const freshFont=freshPresetTypography(presetId);
   return {
     cues: prev?.cues || [],
+    // Saved-cue coverage is project data, not preset style; losing it would let
+    // a deliberate empty edit or an extend boundary be re-derived on next load.
+    ...(typeof prev?.cues_covered_end === 'number' && Number.isFinite(prev.cues_covered_end) && prev.cues_covered_end >= 0 ? { cues_covered_end: prev.cues_covered_end } : {}),
     position: prev?.position || 'bottom',
+    position_x:prev?.position_x,
+    position_y:prev?.position_y,
+    ...(prev && 'position_explicit' in prev ? {position_explicit:(prev as any).position_explicit} : {}),
     emphasis_words: prev?.emphasis_words,
     style: presetId,
+    ...(freshFont?{font_family:freshFont.fontFamily,font_weight:freshFont.bold?'bold' as const:'regular' as const}:{}),
     primary_color: p.colors.text,
     highlight_color: p.colors.active,
-    animation: prev?.animation,
+    // A different preset starts its own motion defaults, just as font/size reset.
+    // Reapplying the same preset preserves a deliberate animation edit. Loading
+    // a saved project never calls this explicit-selection helper.
+    animation: p.cueMotion ? 'none' : prev?.style === presetId ? prev.animation : undefined,
   };
 }
 
 export type { CaptionPresetId, ResolvedCaptionStyle };
+
+/** Materializing legacy edit defaults must not overwrite a preset's own colors. */
+export function captionLegacyColorDefaults(caption: EditorCaptionItem | undefined, highlight = '#FFE600'): Pick<EditorCaptionItem, 'primary_color' | 'highlight_color'> {
+  const id = getEditorCaptionPresetId(caption);
+  const resolved = id ? resolveCaptionPreset(id) : null;
+  return {
+    primary_color: caption?.primary_color || resolved?.textColor || '#FFFFFF',
+    highlight_color: caption?.highlight_color || resolved?.activeColor || highlight,
+  };
+}
+
+/** Display the actual resolved face, not the two-state faux-bold flag. Read-only. */
+export function captionWeightDisplay(caption?: Pick<EditorCaptionItem, 'font_weight'>, style?: ResolvedCaptionStyle | null) {
+  const raw = caption?.font_weight;
+  const weight = style
+    ? style.fontWeight ?? (style.fontFamily === 'Arial Black' ? 900 : style.bold ? 700 : 400)
+    : typeof raw === 'number' ? raw : raw === 'regular' ? 400 : raw === 'black' ? 900 : 700;
+  const names: Record<number, string> = {100:'Thin',200:'ExtraLight',300:'Light',400:'Regular',500:'Medium',600:'SemiBold',700:'Bold',800:'ExtraBold',900:'Black'};
+  return {weight, label: `${names[weight] || 'Weight'} ${weight}`, toggle: weight === 400 ? 'regular' : weight === 700 ? 'bold' : null};
+}

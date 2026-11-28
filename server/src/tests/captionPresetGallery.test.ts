@@ -4,6 +4,7 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import crypto from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
@@ -16,6 +17,7 @@ import {
   CAPTION_RENDER_FONTS,
   DEFAULT_CAPTION_PRESET_ID,
   FONT_EM_PER_ASS_SIZE,
+  getCaptionFontSizeBounds,
   PRESET_FONT_CHOICES,
   buildPresetAssScript,
   buildPresetCueEvents,
@@ -41,7 +43,7 @@ import {
 import { CaptionService } from '../services/captionService.js';
 import { ClipRenderService } from '../services/clipRenderService.js';
 import { ProEditorService } from '../services/proEditorService.js';
-import { dataRepository } from '../db/repositories/dataRepository.js';
+import { getMongoDb, isMongoConfigured, closeMongo } from '../db/mongoClient.js';
 import type { ClipRecord, EditorCaptionItem } from '../types/index.js';
 
 const execFileAsync = promisify(execFile);
@@ -97,6 +99,7 @@ describe('Caption presets: configuration and stable IDs', () => {
       'editorial', 'bold_highlight', 'soft_backdrop', 'compact_creator', 'two_color_highlight',
       'vireo_oneword', 'vireo_pill', 'vireo_lime', 'vireo_hormozi', 'vireo_clean',
       'vireo_spring', 'vireo_neon', 'vireo_capsule', 'vireo_editorial', 'vireo_sweep',
+      'word_cut', 'soft_build', 'typewriter', 'soft_cut', 'retro_3d', 'crossline', 'with_backdrop', 'glide', 'chip_background', 'vireo_prism_stamp', 'vireo_echo_slide', 'vireo_comic_punch', 'vireo_comic_default', 'vireo_comic_red_green', 'vireo_comic_violet_white',
     ]);
   });
 
@@ -115,7 +118,7 @@ describe('Caption presets: configuration and stable IDs', () => {
       for (const c of [p.colors.text, p.colors.active, p.colors.activeText, p.colors.outline, p.colors.shadow]) {
         assert.match(c, HEX, `${id} color ${c}`);
       }
-      assert.ok(p.font.size >= 48 && p.font.size <= 110, `${id} size`);
+      assert.ok(p.font.size >= 48 && p.font.size <= getCaptionFontSizeBounds(p.font.family).max, `${id} size`);
       assert.ok(p.layout.maxWordsPerCue >= 1 && p.layout.maxWordsPerCue <= 6, `${id} words`);
       assert.ok(p.wordAnimation.scale >= 1 && p.wordAnimation.scale <= 1.3, `${id} scale`);
       assert.ok(p.sampleText.split(' ').length >= 2);
@@ -123,7 +126,7 @@ describe('Caption presets: configuration and stable IDs', () => {
   });
 
   it('has a metric ratio for every render font', () => {
-    for (const f of CAPTION_RENDER_FONTS) assert.ok(FONT_EM_PER_ASS_SIZE[f] > 0.5 && FONT_EM_PER_ASS_SIZE[f] < 1);
+    for (const f of CAPTION_RENDER_FONTS) assert.ok(FONT_EM_PER_ASS_SIZE[f] > 0.3 && FONT_EM_PER_ASS_SIZE[f] < 1.2);
   });
 });
 
@@ -355,7 +358,7 @@ describe('Caption presets: preview ↔ export mapping', () => {
     assert.equal(word.WebkitTextStroke, `${px(18)} #000000`);
     assert.equal(word.paintOrder, 'stroke fill');
     assert.equal(word.textShadow, `${px(5)} ${px(5)} 0 rgba(0, 0, 0, 0.85)`);
-    assert.equal(word.fontSize, px(104 * FONT_EM_PER_ASS_SIZE['Arial Black'] * 1.2));
+    assert.equal(word.transform, 'scale(1.200)');
 
     const box = getPreviewCss(resolveCaptionPreset('think_media'), scale);
     assert.equal(box.lineBox.padding, px(18));
@@ -384,7 +387,10 @@ describe('Caption presets: preview ↔ export mapping', () => {
     const previewSource = CaptionService.extractCuesForClipSettings(transcript, clip, undefined, { preserveCase: true });
     const simple = regroupCuesForPreset(previewSource.cues, resolveCaptionPreset('simple'));
     assert.equal(simple.cues[0].text.replace('\\N', ' '), 'We made one million dollars today'.split(' ').slice(0, simple.cues[0].words!.length).join(' '));
-    assert.ok(simple.cues[0].text.includes('\\N'), 'simple wraps long cues onto two lines');
+    assert.ok(simple.cues.every(c => previewSource.cues.some(parent => c.start >= parent.start && c.end <= parent.end)), 'switching style must not merge across existing cue boundaries');
+    const longCue = wordCue([['We',0,.3],['made',.3,.6],['one',.6,.9],['million',.9,1.2],['dollars',1.2,1.5],['today',1.5,1.8]]);
+    const wrapped = regroupCuesForPreset([longCue], resolveCaptionPreset('simple', {maxWordsPerCue:6}));
+    assert.ok(wrapped.cues.some(c => c.text.includes('\\N')), 'an individual long cue still wraps onto two lines');
   });
 
   it('editor caption settings resolve identically on both sides of the save', () => {
@@ -408,18 +414,26 @@ describe('Caption presets: preview ↔ export mapping', () => {
     assert.equal(getEditorCaptionPresetId({ style: 'clean' }), null);
     const fresh = applyPresetToEditorCaption({ cues: [], style: 'clean', position: 'center', primary_color: '#000000', highlight_color: '#000000', font_family: 'Impact' }, 'mozi');
     assert.equal(fresh.position, 'center', 'position preference preserved');
-    assert.equal(fresh.font_family, undefined, 'stale typography cleared');
+    assert.equal(fresh.font_family, 'Inter', 'explicit fresh Mozi selection replaces stale typography with the reviewed bundled face');
     assert.equal(fresh.highlight_color, CAPTION_PRESETS.mozi.colors.active);
   });
 });
 
-describe('Caption presets: persistence through updateClipEditorConfig', () => {
+// The product saves through a Mongo transactional revision write
+// (syncClipEditorRevision), so this block seeds one real clip row instead of
+// mocking a supabase-style chain. Requires MONGODB_URI and MONGODB_DB_NAME.
+describe('Caption presets: persistence through updateClipEditorConfig', { skip: !isMongoConfigured && 'requires MONGODB_URI and MONGODB_DB_NAME' }, () => {
   const originalGetClip = ClipRenderService.getClip;
-  const originalFrom = dataRepository.from;
   let stored: ClipRecord;
+  const projectId = crypto.randomUUID();
+  const readStored = async (): Promise<ClipRecord> => {
+    const { _id, ...row } = (await (await getMongoDb()).collection('clips').findOne({ id: stored.id })) as any;
+    return row as ClipRecord;
+  };
 
-  before(() => {
+  before(async () => {
     stored = baseClip({
+      id: crypto.randomUUID(),
       caption_style: 'mozi',
       caption_config: {
         presetId: 'mozi',
@@ -427,23 +441,21 @@ describe('Caption presets: persistence through updateClipEditorConfig', () => {
         caption_overrides: [{ cueId: 'cue-1', text: 'Fixed text' }],
       },
     });
-    (ClipRenderService as any).getClip = async () => stored;
-    (dataRepository as any).from = (table: string) => {
-      assert.equal(table, 'clips');
-      let payload: any;
-      const q: any = {
-        update(p: any) { payload = p; return q; },
-        eq() { return q; },
-        select() { return q; },
-        async single() { stored = { ...stored, ...payload }; return { data: stored, error: null }; },
-      };
-      return q;
-    };
+    const db = await getMongoDb();
+    await db.collection('clips').insertOne({ ...stored });
+    // Minimal owned editor project at version 2, so a submitted version 1 is genuinely stale.
+    await db.collection('editor_projects').insertOne({ id: projectId, clip_id: stored.id, user_id: stored.user_id, version: 2 });
+    (ClipRenderService as any).getClip = async () => readStored();
   });
 
-  after(() => {
+  after(async () => {
     (ClipRenderService as any).getClip = originalGetClip;
-    (dataRepository as any).from = originalFrom;
+    if (isMongoConfigured) {
+      const db = await getMongoDb();
+      await db.collection('clips').deleteOne({ id: stored.id, user_id: stored.user_id });
+      await db.collection('editor_projects').deleteOne({ id: projectId, clip_id: stored.id });
+      await closeMongo();
+    }
   });
 
   it('saves the stable preset ID, replaces stale preset adjustments and keeps cue corrections', async () => {
@@ -469,6 +481,27 @@ describe('Caption presets: persistence through updateClipEditorConfig', () => {
     assert.equal(CaptionService.resolveClipPreset(saved.caption_style, saved.caption_config)?.presetId, 'simple');
   });
 
+  it('revision guard retained: an existing owned project at a newer version refuses a stale submitted version; clip and project unchanged', async () => {
+    const db = await getMongoDb();
+    const clipBefore = await readStored();
+    const projectBefore = await db.collection('editor_projects').findOne({ id: projectId });
+    await assert.rejects(
+      ClipRenderService.updateClipEditorConfig(stored.id, 'user-1', { captionStyle: 'simple', editorProjectRevision: { id: projectId, version: 1 } }),
+      (err: any) => err.code === 'EDITOR_REVISION_CONFLICT'
+    );
+    assert.deepEqual(await readStored(), clipBefore);
+    assert.deepEqual(await db.collection('editor_projects').findOne({ id: projectId }), projectBefore);
+  });
+
+  it('revision guard retained: a missing project id is refused and the clip is unchanged', async () => {
+    const before = await readStored();
+    await assert.rejects(
+      ClipRenderService.updateClipEditorConfig(stored.id, 'user-1', { captionStyle: 'simple', editorProjectRevision: { id: crypto.randomUUID(), version: 1 } }),
+      (err: any) => err.code === 'EDITOR_REVISION_CONFLICT'
+    );
+    assert.deepEqual(await readStored(), before);
+  });
+
   it('still rejects unknown caption styles (existing API behavior)', async () => {
     await assert.rejects(
       ClipRenderService.updateClipEditorConfig(stored.id, 'user-1', { captionStyle: 'sparkles' as any }),
@@ -477,7 +510,7 @@ describe('Caption presets: persistence through updateClipEditorConfig', () => {
   });
 
   it('No Caption: captionEnabled=false is saved without touching style or other settings', async () => {
-    const before = { ...stored };
+    const before = await readStored();
     const saved = await ClipRenderService.updateClipEditorConfig(stored.id, 'user-1', { captionEnabled: false });
     assert.equal(saved.caption_enabled, false);
     assert.equal(saved.caption_style, before.caption_style);

@@ -3,7 +3,7 @@ import { logger } from '../../utils/logger.js';
 import { TranscriptionProvider } from './transcriptionProvider.js';
 import { NormalizedTranscriptionResult, TranscriptionOptions } from './types.js';
 import { GroqTranscriptionProvider } from './groqTranscriptionProvider.js';
-import { OpenRouterTranscriptionProvider } from './openRouterTranscriptionProvider.js';
+import { createConfiguredOpenRouterProvider } from './openRouterTranscriptionProvider.js';
 
 /**
  * Runtime failover between the two Whisper providers (roadmap Phase 6).
@@ -21,6 +21,7 @@ const NON_FAILOVER_MESSAGE_PATTERNS = [
 
 /** Errors that justify trying the secondary provider. */
 export function isFailoverWorthy(err: unknown): boolean {
+  if (['TRANSCRIPTION_PROVIDER_CREDITS_UNAVAILABLE','TRANSCRIPT_WORD_TEXT_REVIEW_REQUIRED','TRANSCRIPT_REVIEW_REQUIRED','PARAKEET_WORD_TIMING_REQUIRED','MAI_WORD_TIMING_REQUIRED'].includes((err as any)?.code)) return false;
   const message = err instanceof Error ? err.message : String(err);
   if (NON_FAILOVER_MESSAGE_PATTERNS.some((p) => p.test(message))) return false;
   // Normalized provider errors carry their HTTP status; everything except
@@ -59,6 +60,8 @@ export class FailoverTranscriptionProvider implements TranscriptionProvider {
         logger.info(`[Transcription] Failover succeeded via '${this.secondary.name}'.`);
         return result;
       } catch (secondaryErr) {
+        // A terminal secondary response never becomes a generic retryable error.
+        if(!isFailoverWorthy(secondaryErr))throw secondaryErr;
         const secondaryMsg = secondaryErr instanceof Error ? secondaryErr.message : String(secondaryErr);
         const err = new Error(
           `Transcription failed on the primary provider (${primaryMsg}) and the secondary provider (${secondaryMsg}).`
@@ -72,21 +75,25 @@ export class FailoverTranscriptionProvider implements TranscriptionProvider {
 
 /**
  * Production entrypoint: primary provider per TRANSCRIPTION_PROVIDER env, with
- * automatic failover to the alternate provider when its API key is configured.
+ * legacy Groq-to-OpenRouter failover when its API key is configured.
+ * An explicit OpenRouter selection never sends audio directly to another service.
  */
 export function getTranscriptionProviderWithFailover(): TranscriptionProvider {
   const chosen = (config.transcriptionProvider || 'groq').toLowerCase().trim();
   const groq = new GroqTranscriptionProvider();
-  const openrouter = new OpenRouterTranscriptionProvider();
+  const openrouter = createConfiguredOpenRouterProvider();
 
   let primary: TranscriptionProvider;
   let secondary: TranscriptionProvider | null = null;
   if (chosen === 'openrouter') {
     primary = openrouter;
-    if (config.groqApiKey) secondary = groq;
-  } else {
+    // Selecting OpenRouter is a service-routing boundary, not permission to
+    // send audio to a separately configured Groq account after an error.
+  } else if (chosen === 'groq') {
     primary = groq;
     if (config.openrouterApiKey) secondary = openrouter;
+  } else {
+    throw new Error(`Unsupported transcription provider: ${chosen}`);
   }
 
   return new FailoverTranscriptionProvider(primary, secondary);

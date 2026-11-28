@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 
@@ -228,11 +229,10 @@ describe('Phase 2 — post-render output validation gate', () => {
     );
   });
 
-  it('tolerates muted clips (no audio expected) and unavailable probes', async () => {
+  it('tolerates muted clips but rejects unavailable output probes', async () => {
     const file = await renderClip([...VIDEO_ONLY, '-c:v', 'libx264', '-pix_fmt', 'yuv420p'], 'muted.mp4');
     await assert.doesNotReject(() => ClipRenderService.validateRenderedOutput(file, 0.5, { expectAudio: false }));
-    // Missing file: probe fails, gate degrades to a warning instead of throwing.
-    await assert.doesNotReject(() => ClipRenderService.validateRenderedOutput(path.join(tmpDir, 'missing.mp4'), 0.5, { expectAudio: true }));
+    await assert.rejects(() => ClipRenderService.validateRenderedOutput(path.join(tmpDir, 'missing.mp4'), 0.5, { expectAudio: true }), { code: 'OUTPUT_VALIDATION_FAILED' });
   });
 });
 
@@ -243,19 +243,22 @@ describe('Phase 2 — output key idempotency on retry', () => {
     assert.match(key, /v3\/render\.mp4$/);
   });
 
-  it('renderClipJob keys the upload off clip.render_version (stable across job retries)', () => {
-    const src = fs.readFileSync(path.resolve(process.cwd(), 'src/services/clipRenderService.ts'), 'utf8');
-    assert.match(src, /renderObjectKey\(clip\.user_id, clip\.project_id, clip\.id, renderVersion\)/);
+  it('renderClipJob uses immutable attempt objects within the clip render version', () => {
+    const src = fs.readFileSync(fileURLToPath(new URL('../services/clipRenderService.ts',import.meta.url)), 'utf8');
+    // Stable per-version retry keys let a late stale worker overwrite current
+    // bytes. The helper remains for legacy reads; new writes isolate attempts.
+    assert.match(src, /renderAttemptObjectKey\(clip\.user_id, clip\.project_id, clip\.id, renderVersion,attemptId\)/);
     assert.match(src, /const renderVersion = Number\(clip\.render_version \|\| 1\)/);
   });
 });
 
 describe('Phase 2 — service wiring guards', () => {
-  const renderSource = fs.readFileSync(path.resolve(process.cwd(), 'src/services/clipRenderService.ts'), 'utf8');
+  const renderSource = fs.readFileSync(fileURLToPath(new URL('../services/clipRenderService.ts',import.meta.url)), 'utf8');
 
   it('both render paths share one reframing decision', () => {
-    assert.match(renderSource, /resolveReframeDecision\(clip, durationSec\)/);
-    assert.match(renderSource, /clipStartSec: startSec/);
+    // Current worker also carries the verified downloaded source digest.
+    assert.match(renderSource, /resolveReframeDecision\(clip, durationSec, canvasScale, sourceSha256, srcDims\)/);
+    assert.match(renderSource, /clipStartSec:\s*storedPlan\?\.sourceAnchor \?\? startSec/);
   });
 
   it('the output gate runs before the upload stage', () => {

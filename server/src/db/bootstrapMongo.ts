@@ -1,5 +1,8 @@
+import {assertDurableDispatchPolicy} from './durableDispatchPolicy.js';
+import {ensureDurableDispatchIndexes} from './durableDispatchIndexes.js';
+import {isDeepStrictEqual} from 'node:util';
 import { Db } from 'mongodb';
-import { getMongoDb } from './mongoClient.js';
+import { getMongoDb, assertDatabaseTransactionalTopology } from './mongoClient.js';
 import { logger } from '../utils/logger.js';
 
 const UUID_PATTERN = '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-5][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$';
@@ -7,7 +10,7 @@ const UUID_PATTERN = '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-5][0-9a-fA-F]{3}-[89abAB
 const collections = [
   'profiles', 'projects', 'transcripts', 'creator_profiles', 'content_outputs',
   'usage_events', 'subscription_limits', 'clip_candidates', 'clips',
-  'render_jobs', 'reframe_tracks', 'social_account_connections', 'oauth_states',
+  'render_jobs', 'render_quota_fences', 'project_quota_fences', 'render_submissions', 'candidate_creations', 'reframe_tracks', 'social_account_connections', 'oauth_states',
   'published_posts', 'publish_jobs',
   'billing_customers', 'subscriptions', 'billing_events', 'billing_invoices',
   'billing_checkouts',
@@ -26,6 +29,7 @@ const collections = [
   'idempotency_keys',
   'video_intelligence',
   'project_upload_attempts',
+  'public_id_index',
 ] as const;
 
 // Phase 4B.3: Bounded Wallet Schema Definition (Strict JSON Schema, Zero Unbounded Arrays)
@@ -80,13 +84,12 @@ export async function auditWalletCollectionValidator(database: Db): Promise<{
   const existingValidator = collInfo?.options?.validator;
   const validationLevel = collInfo?.options?.validationLevel;
 
-  // Check if existing validator matches the bounded schema (checks required fields, additionalProperties, multipleOf: 1, max)
+  // Whole-schema equality is order independent. Enforcement can be disabled
+  // even when the schema itself is current, so inspect both settings as well.
   const isCurrent =
-    existingValidator?.$jsonSchema &&
-    existingValidator.$jsonSchema.additionalProperties === false &&
-    existingValidator.$jsonSchema.properties?.available_credits?.multipleOf === 1 &&
-    existingValidator.$jsonSchema.properties?.available_credits?.maximum === 9007199254740991 &&
-    existingValidator.$jsonSchema.properties?._id?.maxLength === 36;
+    isDeepStrictEqual(existingValidator, { $jsonSchema: WALLET_COLLECTION_JSON_SCHEMA }) &&
+    (validationLevel === undefined || validationLevel === 'strict') &&
+    (collInfo?.options?.validationAction === undefined || collInfo.options.validationAction === 'error');
 
   if (isCurrent) {
     logger.info('[BootstrapMongo] credit_wallets collection validator is CURRENT and enforced in strict mode.');
@@ -105,6 +108,7 @@ export async function auditWalletCollectionValidator(database: Db): Promise<{
       collMod: 'credit_wallets',
       validator: { $jsonSchema: WALLET_COLLECTION_JSON_SCHEMA },
       validationLevel: 'strict',
+      validationAction: 'error',
     });
     hasCollModPermission = true;
     logger.info('[BootstrapMongo] Successfully upgraded credit_wallets validator to final schema via collMod.');
@@ -133,6 +137,10 @@ export async function auditWalletCollectionValidator(database: Db): Promise<{
 /** Idempotent index/bootstrap setup. Run with an app DB user allowed to create indexes. */
 export async function bootstrapMongo(db?: Db): Promise<void> {
   const database = db ?? await getMongoDb();
+  // Gate before schema writes: this app requires transactional topology.
+  await assertDatabaseTransactionalTopology(database);
+  await assertDurableDispatchPolicy(database);
+  await ensureDurableDispatchIndexes(database);
   const existing = new Set((await database.listCollections({}, { nameOnly: true }).toArray()).map((item) => item.name));
   for (const name of collections) {
     if (!existing.has(name)) {
@@ -189,6 +197,10 @@ export async function bootstrapMongo(db?: Db): Promise<void> {
     .catch(() => undefined);
 
   await Promise.all([
+    // Waitlist uniqueness must be ready before public capture admission.
+    database.collection('waitlist').createIndex({ email: 1 }, { unique: true }),
+    database.collection('waitlist_mail_intents').createIndex({ email: 1, kind: 1 }, { unique: true }),
+    database.collection('waitlist_mail_intents').createIndex({ status: 1, created_at: 1 }),
     database.collection('profiles').createIndex({ user_id: 1 }, { unique: true }),
     database.collection('projects').createIndex({ id: 1 }, { unique: true }),
     database.collection('projects').createIndex({ user_id: 1, created_at: -1 }),
@@ -208,6 +220,9 @@ export async function bootstrapMongo(db?: Db): Promise<void> {
     database.collection('clips').createIndex({ id: 1 }, { unique: true }),
     database.collection('clips').createIndex({ project_id: 1, user_id: 1, render_status: 1 }),
     database.collection('render_jobs').createIndex({ id: 1 }, { unique: true }),
+    database.collection('render_jobs').createIndex({user_id:1,created_at:1}),
+    database.collection('render_jobs').createIndex({status:1,created_at:1}),
+    database.collection('render_jobs').createIndex({user_id:1,started_at:-1}),
     database.collection('render_jobs').createIndex({ clip_id: 1, user_id: 1, status: 1, created_at: -1 }),
     database.collection('reframe_tracks').createIndex({ id: 1 }, { unique: true }),
     database.collection('reframe_tracks').createIndex({ clip_id: 1, user_id: 1, status: 1 }),
@@ -454,6 +469,10 @@ export async function bootstrapMongo(db?: Db): Promise<void> {
     database.collection('video_intelligence').createIndex({ user_id: 1, source_hash: 1 }, { unique: true }),
     database.collection('video_intelligence').createIndex({ user_id: 1, created_at: -1 }),
     database.collection('video_intelligence').createIndex({ source_hash: 1 }),
+    // Public ID lookup index (P0-G)
+    database.collection('public_id_index').createIndex({ public_id: 1 }, { unique: true }),
+    database.collection('public_id_index').createIndex({ internal_id: 1 }, { unique: true }),
+    database.collection('public_id_index').createIndex({ user_id: 1, entity_type: 1 }),
     database.collection('video_intelligence').createIndex({ status: 1, locked_at: 1 }),
 
     // Phase 4B.4 Upload Lifecycle & Orphan Prevention indexes

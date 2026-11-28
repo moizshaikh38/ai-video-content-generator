@@ -1,18 +1,65 @@
+import {sourceTextReviewNotice,type SourceTextReviewNotice} from '../shared/sourceTextReviewNotice.js';
+import { explicitCropScaleUpdate } from '../shared/explicitCropScaleUpdate.js';
+import {completePendingHookInitialization,recoverPendingHookCompletion} from '../db/repositories/pendingHookInitializationRepository.js';
+import {nonPortraitAutoFullSourceFit} from '../shared/nonPortraitAutoFit.js';
+import {automaticHeadlineText} from '../shared/autoHookTitle.js';
+import {BurnedSubtitleService} from './burnedSubtitleService.js';
+import {supervisedExecFile} from './queue/supervisedExecFile.js';
+import {renewRenderLeaseForCv} from './queue/renderLeaseClaim.js';
+import {runsBackgroundWorkers,hostRenderCapacity,ffmpegThreadArgs,ffmpegEncoderThreadArgs} from './runtimePolicy.js';
+import type {RenderQuotaPolicy} from '../db/repositories/renderQuotaRepository.js';
+import {enforceSavedRenderFreshness} from './renderFreshnessGuard.js';
+import {assertRenderAssetOwnership,assertRenderAssetsMaterialized} from '../utils/renderAssetOwnership.js';
+import {suppressStaleCaptionEmojis} from '../shared/sparseCaptionEmojiProject.js';
+import {workLifecycle} from './queue/workLifecycle.js';
+import {verifiedCaptionAssPath} from '../shared/captionBurnInArtifact.js';
+import {syncClipEditorRevision} from '../db/repositories/editorRevisionRepository.js';
+import {editorRenderSnapshot,type EditorRenderSnapshot} from '../shared/editorRenderSnapshot.js';
+import { validateOutputFile } from '../shared/outputValidation.js';
+import {quickCaptionWindows} from '../shared/sceneCaptionPlacement.js';
+import {primaryVisibleVideoItems,usesGeneratedSliceGraph} from '../shared/primaryVideoItems.js';
+import {singleItemSourceWindow} from '../shared/automaticSourceClock.js';
+import {resolveMeasuredItemPlan} from './itemShotPlanService.js';
+import {prepareSliceRender} from './sliceRenderPreparation.js';
+import {sourceObjectReceiptMatches,type SourceObjectReceipt} from '../shared/sourceObjectReceipt.js';
+import {reviewEncodedAudio} from './encodedAudioReviewService.js';
+import {assertSelectionSourceCurrent} from './selectionSourceGuardService.js';
+
+import {shotPlanOptions} from '../shared/shotPlanOptions.js';
+import {candidateCompositionOptions} from '../shared/automaticLayoutCandidate.js';
+import {legacyFit43Plan,legacyPolicyFallback} from '../shared/automaticLayoutPolicy.js';
+import {storedScenePlanWindow} from '../shared/storedScenePlanWindow.js';
+import {expandSceneLayoutProject} from '../shared/sceneLayoutOverrides.js';
+import { resolveCaptionPreset } from '../shared/captionPresets.js';
+import { clampCaptionFontSize } from '../shared/captionPresets.js';
+import { assFontsDirArg } from './editorFontFiles.js';
+import { canvasDims, parseRenderResolution, resolveEffectiveResolution, type EffectiveResolution } from '../shared/renderResolution.js';
+import type {CandidateCreationPreparation} from '../db/repositories/clipRepository.js';
+import {automaticFitFocusY} from '../shared/automaticFitGeometry.js';
 import { createClipWithJob } from '../db/repositories/clipRepository.js';
-import { isMongoConfigured, getMongoDb } from '../db/mongoClient.js';
+import { isMongoConfigured, getMongoDb, getMongoClient } from '../db/mongoClient.js';
+import {renderRetryBudget} from '../shared/renderRetryBudget.js';
+import {claimOwnerFairRenderLease as claimRenderLease,nextOwnerFairRenderJob} from './queue/ownerFairRenderQueue.js';
+import {notifyRenderCapacityAvailable} from './queue/renderCapacitySignal.js';
+import {recoverRenderQueue} from './queue/renderQueueRecovery.js';
+import {failQueuedRenderJob, queuedRenderSnapshotFilter} from './queue/renderPreleaseOutcome.js';
+import {commitFencedRenderOutcome} from './queue/renderLeaseCommit.js';
+import {commitUploadedRenderOutcome} from './queue/renderUploadedCommit.js';
 import { dataRepository, ownerContext } from '../db/repositories/dataRepository.js';
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
 import crypto from 'crypto';
 import ffmpeg from 'fluent-ffmpeg';
-import ffmpegStatic from 'ffmpeg-static';
-import { clipObjectPrefix, deletePrefix, downloadObjectToFile, renderObjectKey, signObjectGet, uploadFile } from './objectStorageService.js';
+import { getRenderFfmpeg } from '../utils/drawtextFfmpeg.js';
+import { clipObjectPrefix, deletePrefix, downloadObjectToFile, headObject, computeFileStreamSha256, renderAttemptObjectKey, signObjectGet, uploadFile } from './objectStorageService.js';
 import { deleteClipRecords } from '../db/repositories/deletionRepository.js';
+import { admitClipDeletion } from './deletionAdmissionService.js';
 import { logger } from '../utils/logger.js';
 import { config } from '../config/index.js';
 import {
   ClipRecord,
+  EditorTrackItem,
   RenderJobRecord,
   ClipAspectRatio,
   ClipCropMode,
@@ -36,7 +83,7 @@ import { JobReliabilityService } from './queue/jobReliabilityService.js';
 import { ProEditorService } from './proEditorService.js';
 import { AudioDuckingService } from './audioDuckingService.js';
 import { FilterGraphBuilder } from './ffmpeg/filterGraphBuilder.js';
-import { execFile, execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { ClipPosterService } from './clipPosterService.js';
 import { WatermarkService } from './watermarkService.js';
@@ -48,45 +95,13 @@ const execFileAsync = promisify(execFile);
 /**
  * drawtext (watermark, headline and text overlays) needs libfreetype, which
  * the bundled ffmpeg-static build lacks; renders under it fail with ffmpeg's
- * opaque "Error opening output files: Filter not found". FFMPEG_BIN stays the
- * explicit override. Otherwise probe the bundled binary for drawtext and fall
- * back to a system ffmpeg that has it, so deployments without FFMPEG_BIN set
- * still render correctly instead of failing every watermarked render.
+ * opaque "Error opening output files: Filter not found". getRenderFfmpeg is
+ * the single resolution every fluent-ffmpeg configuration in this process
+ * must share: setFfmpegPath writes a process-wide module cache, so any
+ * module pinning a different binary (e.g. ffmpeg-static) at import time
+ * silently overrides the render binary for the whole process.
  */
-function probeDrawtextSupport(bin: string): boolean {
-  try {
-    const out = execFileSync(bin, ['-hide_banner', '-filters'], {
-      stdio: ['ignore', 'pipe', 'ignore'],
-      timeout: 10000,
-    }).toString();
-    return /(^|\s)drawtext\s/.test(out);
-  } catch {
-    return false;
-  }
-}
-
-function resolveFfmpegBinary(): string {
-  const override = process.env.FFMPEG_BIN;
-  if (override) {
-    if (!probeDrawtextSupport(override)) {
-      logger.warn(`[ClipRender] FFMPEG_BIN (${override}) lacks drawtext support; watermark, headline and text-overlay renders will fail with this binary. Point FFMPEG_BIN at a full ffmpeg build (libfreetype enabled).`);
-    }
-    return override;
-  }
-  const bundled = (ffmpegStatic as unknown as string) || 'ffmpeg';
-  if (probeDrawtextSupport(bundled)) return bundled;
-  for (const candidate of ['ffmpeg', '/usr/bin/ffmpeg', '/usr/local/bin/ffmpeg', '/opt/homebrew/bin/ffmpeg']) {
-    if (candidate === bundled) continue;
-    if (probeDrawtextSupport(candidate)) {
-      logger.warn(`[ClipRender] Bundled ffmpeg lacks drawtext support; falling back to ${candidate} so watermark/text overlays render.`);
-      return candidate;
-    }
-  }
-  logger.warn('[ClipRender] No ffmpeg with drawtext support found; watermark and text-overlay renders will fail. Set FFMPEG_BIN to a full ffmpeg build.');
-  return bundled;
-}
-
-const ffmpegBin = resolveFfmpegBinary();
+const ffmpegBin = getRenderFfmpeg();
 
 // Configure fluent-ffmpeg to use the same resolved binary
 if (ffmpegBin) {
@@ -100,12 +115,49 @@ export const activeRenderSet = new Set<string>();
 // Inline (request-triggered) launches defer to the background sweep once the
 // per-process cap is reached; the job stays 'queued' and is picked up later.
 export function maxConcurrentRenders(): number {
-  const cpus = os.cpus().length || 1;
-  return Math.max(1, Math.min(4, Math.floor(cpus / 2)));
+  return hostRenderCapacity(renderOccupancy());
+}
+
+// Admission slots are reserved synchronously, BEFORE any await, by every path that
+// starts a render (inline launch and background sweep). activeRenderSet only fills
+// after renderClipJob's first awaits (clip fetch, Mongo lease claim), so counting it
+// alone let two launches in the same tick both pass the cap, and the sweep never
+// checked the cap at all. A slot is always released in a finally.
+const reservedRenderSlots = new Set<string>();
+const leasedRenderSlots = new Set<string>();
+// Never free local capacity on an unverified process stop. Supervisor recovery
+// must prove exit before a restart/recovery plan can clear this quarantine.
+const quarantinedRenderSlots = new Set<string>();
+export function quarantineRenderSlot(clipId:string){quarantinedRenderSlots.add(clipId);}
+
+/** Clip ids that hold a slot, either reserved by a launcher or actively rendering. */
+function occupiedRenderClipIds(): string[] {
+  return Array.from(new Set<string>([...reservedRenderSlots, ...activeRenderSet,...quarantinedRenderSlots]));
+}
+
+export function renderOccupancy(): number {
+  return occupiedRenderClipIds().length;
+}
+
+/**
+ * Reserves one render slot for a clip. Returns false (and reserves nothing) when the
+ * clip already holds a slot or the cap is reached. `cap` is injectable for tests.
+ */
+export function tryReserveRenderSlot(clipId: string, cap: number = maxConcurrentRenders()): boolean {
+  if (workLifecycle.isDraining() || reservedRenderSlots.has(clipId) || activeRenderSet.has(clipId)) return false;
+  if (renderOccupancy() >= cap) return false;
+  reservedRenderSlots.add(clipId);
+  return true;
+}
+
+export function releaseRenderSlot(clipId: string, requestDrain = true): void {
+  if(quarantinedRenderSlots.has(clipId))return;
+  const acquired=leasedRenderSlots.delete(clipId);
+  if(reservedRenderSlots.delete(clipId)&&(requestDrain||acquired)&&!workLifecycle.isDraining())notifyRenderCapacityAvailable();
 }
 
 export function shouldLaunchInlineRender(): boolean {
-  return activeRenderSet.size < maxConcurrentRenders();
+  return runsBackgroundWorkers() && !workLifecycle.isDraining() && renderOccupancy() < maxConcurrentRenders();
 }
 
 /**
@@ -114,22 +166,30 @@ export function shouldLaunchInlineRender(): boolean {
  * started in index.ts picks it up.
  */
 export function launchInlineRender(clipId: string, userId: string, jobId: string | undefined): boolean {
-  if (!shouldLaunchInlineRender()) {
-    logger.warn(`[ClipRender] Inline render deferred to background sweep for clip ${clipId} (concurrency cap ${maxConcurrentRenders()} reached)`);
+  if(!runsBackgroundWorkers())return false;
+  if (!tryReserveRenderSlot(clipId)) {
+    logger.warn(`[ClipRender] Inline render deferred to background sweep for clip ${clipId} (concurrency cap ${maxConcurrentRenders()} reached or clip already holds a slot)`);
     return false;
   }
-  ownerContext.run(userId, () => {
-    ClipRenderService.renderClipJob(clipId, userId, jobId).catch((renderErr) => {
-      logger.error('Background clip rendering caught top-level error', {
-        clipId,
-        error: renderErr instanceof Error ? renderErr.message : String(renderErr),
-      });
+  try {
+    ownerContext.run(userId, () => {
+      void workLifecycle.run('inline-render-slot',async()=>{
+        try{await ClipRenderService.renderClipJob(clipId,userId,jobId);}
+        catch(renderErr){logger.error('Background clip rendering caught top-level error',{clipId,error:renderErr instanceof Error?renderErr.message:String(renderErr)});}
+        finally{releaseRenderSlot(clipId);}
+      }).catch(launchErr=>{releaseRenderSlot(clipId);logger.warn('Inline render stopped before admission',{clipId,error:String(launchErr)});});
     });
-  });
+  } catch (launchErr) {
+    releaseRenderSlot(clipId);
+    throw launchErr;
+  }
   return true;
 }
 
 export interface CreateClipResult {
+  creationId?:string;
+  preparation?:string;
+  replayed?:boolean;
   clip: ClipRecord;
   renderJob: RenderJobRecord;
 }
@@ -152,7 +212,7 @@ export interface QuickClipAudioGraph {
  * Checks if a clip is currently rendering in-memory
  */
 export function isClipRenderActive(clipId: string): boolean {
-  return activeRenderSet.has(clipId);
+  return activeRenderSet.has(clipId) || reservedRenderSlots.has(clipId);
 }
 
 /**
@@ -196,47 +256,30 @@ export function composeQuickVideoGraph(videoFilters: string[]): { graph: string;
 
 export function buildCropFilter(
   aspectRatio: ClipAspectRatio = '9:16',
-  cropConfig?: { focusX?: number; focusY?: number; scale?: number }
+  cropConfig?: { focusX?: number; focusY?: number; scale?: number },
+  canvasScale = 1
 ): string {
   const fx = Math.min(1.0, Math.max(0.0, Number(cropConfig?.focusX ?? 0.5)));
   const fy = Math.min(1.0, Math.max(0.0, Number(cropConfig?.focusY ?? 0.5)));
   // Zoom factor: 1 = cover window fills the frame, >1 crops a smaller window
   // around the focus and scales it back up (single-pass to avoid double blur).
   const zoom = Math.min(4.0, Math.max(1.0, Number(cropConfig?.scale ?? 1)));
+  const { width: ow, height: oh } = canvasDims(aspectRatio, canvasScale);
+  const arW = aspectRatio === '16:9' ? 16 : aspectRatio === '1:1' ? 1 : 9;
+  const arH = aspectRatio === '16:9' ? 9 : aspectRatio === '1:1' ? 1 : 16;
 
   if (zoom > 1) {
-    const ar = aspectRatio === '16:9' ? { w: 16, h: 9, ow: 1920, oh: 1080 } : aspectRatio === '1:1' ? { w: 1, h: 1, ow: 1080, oh: 1080 } : { w: 9, h: 16, ow: 1080, oh: 1920 };
     return (
-      `crop=w='min(iw,ih*${ar.w}/${ar.h})/${zoom}':h='min(ih,iw*${ar.h}/${ar.w})/${zoom}'` +
-      `:x='(in_w-out_w)*${fx}':y='(in_h-out_h)*${fy}',scale=${ar.ow}:${ar.oh}`
+      `crop=w='min(iw,ih*${arW}/${arH})/${zoom}':h='min(ih,iw*${arH}/${arW})/${zoom}'` +
+      `:x='(in_w-out_w)*${fx}':y='(in_h-out_h)*${fy}',scale=${ow}:${oh}`
     );
   }
 
-  // If focus is default center (0.5, 0.5), return the canonical center-crop filter
-  if (fx === 0.5 && fy === 0.5) {
-    switch (aspectRatio) {
-      case '9:16':
-        return 'scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920';
-      case '1:1':
-        return 'scale=1080:1080:force_original_aspect_ratio=increase,crop=1080:1080';
-      case '16:9':
-        return 'scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080';
-      default:
-        return 'scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920';
-    }
-  }
-
+  const base = `scale=${ow}:${oh}:force_original_aspect_ratio=increase,crop=${ow}:${oh}`;
+  // Default focus is the canonical center-crop filter.
+  if (fx === 0.5 && fy === 0.5) return base;
   // Manual framing crop using exact clamped focus offsets
-  switch (aspectRatio) {
-    case '9:16':
-      return `scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920:(in_w-out_w)*${fx}:(in_h-out_h)*${fy}`;
-    case '1:1':
-      return `scale=1080:1080:force_original_aspect_ratio=increase,crop=1080:1080:(in_w-out_w)*${fx}:(in_h-out_h)*${fy}`;
-    case '16:9':
-      return `scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080:(in_w-out_w)*${fx}:(in_h-out_h)*${fy}`;
-    default:
-      return `scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920:(in_w-out_w)*${fx}:(in_h-out_h)*${fy}`;
-  }
+  return `${base}:(in_w-out_w)*${fx}:(in_h-out_h)*${fy}`;
 }
 
 /**
@@ -247,9 +290,11 @@ export function buildFitFilter(
   aspectRatio: ClipAspectRatio = '9:16',
   zoom: number = 1,
   focusX: number = 0.5,
-  focusY: number = 0.5
+  focusY: number = 0.5,
+  canvasScale: number = 1
 ): string {
-  const ar = aspectRatio === '16:9' ? { w: 1920, h: 1080 } : aspectRatio === '1:1' ? { w: 1080, h: 1080 } : { w: 1080, h: 1920 };
+  const cd = canvasDims(aspectRatio, canvasScale);
+  const ar = { w: cd.width, h: cd.height };
   const z = Math.min(4, Math.max(1, Number(zoom) || 1));
   if (z <= 1) {
     return `scale=${ar.w}:${ar.h}:force_original_aspect_ratio=decrease,pad=${ar.w}:${ar.h}:(ow-iw)/2:(oh-ih)/2:color=black`;
@@ -275,16 +320,95 @@ export function buildFitFilter(
 export function buildBlurFitChain(
   aspectRatio: ClipAspectRatio = '9:16',
   zoom: number = 1,
-  tag: string = 'vcb'
+  tag: string = 'vcb',
+  canvasScale: number = 1,
+  focusX: number = 0.5,
+  focusY: number = 0.5
 ): string {
-  const ar = aspectRatio === '16:9' ? { w: 1920, h: 1080 } : aspectRatio === '1:1' ? { w: 1080, h: 1080 } : { w: 1080, h: 1920 };
+  const cd = canvasDims(aspectRatio, canvasScale);
+  const ar = { w: cd.width, h: cd.height };
   const z = Math.min(4, Math.max(1, Number(zoom) || 1));
-  const fgW = Math.max(2, Math.round((ar.w * z) / 2) * 2);
+  // Contain on BOTH axes before zoom. Width-only scaling cuts tall sources.
+  const zoomFilter = z > 1 ? `,scale=trunc(iw*${z}/2)*2:trunc(ih*${z}/2)*2` : '';
+  const focus = (v: number) => Number.isFinite(v) ? Math.min(1, Math.max(0, v)) : 0.5;
+  const axis = (upper: string, lower: string, v: number) => focus(v) === 0.5 ? `(${upper}-${lower})/2` : `(${upper}-${lower})*${focus(v)}`;
   return (
     `split=2[${tag}_bgs][${tag}_fgs];` +
-    `[${tag}_bgs]scale=${ar.w}:${ar.h}:force_original_aspect_ratio=increase,crop=${ar.w}:${ar.h},boxblur=25:5,eq=brightness=-0.15:contrast=0.95[${tag}_bg];` +
-    `[${tag}_fgs]scale=${fgW}:-2[${tag}_fg];` +
-    `[${tag}_bg][${tag}_fg]overlay=(W-w)/2:(H-h)/2`
+    `[${tag}_bgs]scale=${ar.w}:${ar.h}:force_original_aspect_ratio=increase,crop=${ar.w}:${ar.h},boxblur=${Math.round(25 * canvasScale)}:5,eq=brightness=-0.15:contrast=0.95,setsar=1[${tag}_bg];` +
+    `[${tag}_fgs]scale=${ar.w}:${ar.h}:force_original_aspect_ratio=decrease${zoomFilter}[${tag}_fg];` +
+    `[${tag}_bg][${tag}_fg]overlay=${axis('W', 'w', focusX)}:${axis('H', 'h', focusY)}`
+  );
+}
+
+export interface CanvasBackdropSpec {
+  /** 'blur' = blurred copy of the source; 'color' = solid fill. */
+  kind: 'blur' | 'color';
+  /** #RRGGBB for kind 'color'. */
+  color?: string;
+  /** Inset of the video from every canvas edge, percent of canvas width (0-20). */
+  spacingPct?: number;
+  /** Video corner radius in output pixels (0-120). */
+  cornerRadius?: number;
+  /** When set (w/h, e.g. 4/3), the source is cover-cropped to this band before placement (Fit band). */
+  bandAspect?: number;
+  /** Vertical band placement 0-1 on the canvas (0.5 = centered). Only used with bandAspect. */
+  bandPlaceY?: number;
+  /** Crop focus 0-1 inside the source for the band crop. */
+  focusX?: number;
+  focusY?: number;
+}
+
+export function normalizeBackdropHex(input: unknown, fallback = '000000'): string {
+  const m = String(input ?? '').trim().replace(/^#/, '');
+  return /^[0-9a-fA-F]{6}$/.test(m) ? m.toUpperCase() : fallback;
+}
+
+/**
+ * Chain-safe backdrop layout used by the pro editor for the Background panel:
+ * the whole frame is scaled to fit inside a spaced inset, optionally rounded,
+ * and composited over a blurred copy of the source or a solid colour. Callers
+ * keep legacy filters when spacing and radius are both 0 (see proEditorService).
+ */
+export function buildBackdropFitChain(
+  aspectRatio: ClipAspectRatio = '9:16',
+  zoom: number = 1,
+  spec: CanvasBackdropSpec,
+  tag: string = 'vcd',
+  /** Output scale vs the 1080-based canvas (1 = 1080p, 2 = 4K-class). Geometry, radius and blur scale with it. */
+  canvasScale: number = 1
+): string {
+  const cs = Math.min(4, Math.max(0.25, Number(canvasScale) || 1));
+  const base = aspectRatio === '16:9' ? { w: 1920, h: 1080 } : aspectRatio === '1:1' ? { w: 1080, h: 1080 } : { w: 1080, h: 1920 };
+  const ar = { w: Math.round(base.w * cs / 2) * 2, h: Math.round(base.h * cs / 2) * 2 };
+  const z = Math.min(4, Math.max(1, Number(zoom) || 1));
+  const space = Math.round((ar.w * Math.min(20, Math.max(0, Number(spec.spacingPct) || 0))) / 100 / 2) * 2;
+  const radius = Math.round(Math.min(120, Math.max(0, Number(spec.cornerRadius) || 0)) * cs);
+  const boxW = Math.max(2, ar.w - 2 * space);
+  const boxH = Math.max(2, ar.h - 2 * space);
+  const fgW = Math.max(2, Math.round((boxW * z) / 2) * 2);
+  const bg = spec.kind === 'color'
+    ? `scale=${ar.w}:${ar.h},drawbox=x=0:y=0:w=${ar.w}:h=${ar.h}:color=0x${normalizeBackdropHex(spec.color)}:t=fill,setsar=1`
+    : `scale=${ar.w}:${ar.h}:force_original_aspect_ratio=increase,crop=${ar.w}:${ar.h},boxblur=${Math.round(25 * cs)}:5,eq=brightness=-0.15:contrast=0.95,setsar=1`;
+  // Zoom the contained frame, not the inset width, so tall sources do not jump to width-fit.
+  const zoomFilter = z > 1 ? `,scale=trunc(iw*${z}/2)*2:trunc(ih*${z}/2)*2` : '';
+  const fgScale = `scale=${boxW}:${boxH}:force_original_aspect_ratio=decrease${zoomFilter}`;
+  let fg = `${fgScale}`;
+  if (spec.bandAspect && spec.bandAspect > 0) {
+    const B = Number(spec.bandAspect).toFixed(5);
+    const fx = Math.min(1, Math.max(0, Number(spec.focusX ?? 0.5))).toFixed(4);
+    const fy = Math.min(1, Math.max(0, Number(spec.focusY ?? 0.5))).toFixed(4);
+    const bandH = Math.max(2, Math.round(fgW / spec.bandAspect / 2) * 2);
+    fg = `crop=w='min(iw,ih*${B})':h='min(ih,iw/${B})':x='(iw-ow)*${fx}':y='(ih-oh)*${fy}',scale=${fgW}:${bandH}`;
+  }
+  if (radius > 0) {
+    const r = radius;
+    fg += `,format=yuva420p,geq=lum='p(X,Y)':cb='p(X,Y)':cr='p(X,Y)':a='if(gt(max(abs(X+0.5-W/2)-(W/2-${r}),0)*max(abs(X+0.5-W/2)-(W/2-${r}),0)+max(abs(Y+0.5-H/2)-(H/2-${r}),0)*max(abs(Y+0.5-H/2)-(H/2-${r}),0),${r}*${r}),0,255)'`;
+  }
+  return (
+    `split=2[${tag}_bgs][${tag}_fgs];` +
+    `[${tag}_bgs]${bg}[${tag}_bg];` +
+    `[${tag}_fgs]${fg}[${tag}_fg];` +
+    `[${tag}_bg][${tag}_fg]overlay=(W-w)/2:${spec.bandAspect&&spec.bandAspect>0&&Number.isFinite(spec.bandPlaceY)?`(H-h)*${Math.min(1,Math.max(0,Number(spec.bandPlaceY))).toFixed(4)}`:'(H-h)/2'}:format=auto`
   );
 }
 
@@ -328,7 +452,9 @@ export class ClipRenderService {
     candidateId: string,
     aspectRatio: ClipAspectRatio = '9:16',
     cropMode: ClipCropMode = 'center',
-    options?: { caption_enabled?: boolean; caption_style?: string; caption_config?: any }
+    options?: { caption_enabled?: boolean; caption_style?: string; caption_config?: any },
+    creation?:CandidateCreationPreparation,
+    quotaPolicy?:RenderQuotaPolicy
   ): Promise<CreateClipResult> {
     if (!isMongoConfigured) {
       const err = new Error('Database service is not configured.');
@@ -344,12 +470,18 @@ export class ClipRenderService {
 
     const validRatios: ClipAspectRatio[] = ['9:16', '1:1', '16:9'];
     const validAspectRatio = validRatios.includes(aspectRatio) ? aspectRatio : '9:16';
-    const { clip, renderJob } = await createClipWithJob(projectId, candidateId, userId, validAspectRatio, cropMode, options);
+    const {data:candidateForSource,error:candidateReadError} = await dataRepository.from('clip_candidates').select('metadata').eq('id',candidateId).eq('project_id',projectId).eq('user_id',userId).maybeSingle();
+    if(candidateReadError)throw new AppError('Clip candidate could not be read.',503,candidateReadError.code||'DATABASE_UNAVAILABLE');
+    if(!candidateForSource)throw new AppError('Clip candidate not found.',404,'CANDIDATE_NOT_FOUND');
+    await assertSelectionSourceCurrent(userId,projectId,candidateForSource?.metadata?.selection_source_receipt);
+    const result = await createClipWithJob(projectId, candidateId, userId, validAspectRatio, cropMode, options,creation,quotaPolicy);
+    const {clip,renderJob}=result;
 
     // 6. Launch in-process background rendering (deferred to the sweep when at cap)
-    launchInlineRender(clip.id, userId, renderJob.id);
+    if(!result.replayed)launchInlineRender(clip.id, userId, renderJob.id);
 
     return {
+      ...(creation?{creationId:creation.intent.id,preparation:creation.intent.preparation,replayed:result.replayed}:{}),
       clip: clip as ClipRecord,
       renderJob: renderJob as RenderJobRecord,
     };
@@ -377,12 +509,13 @@ export class ClipRenderService {
   public static async ensureSourceVideo(
     sourceStoragePath: string | null | undefined,
     targetLocalPath: string,
-    options: { timeoutMs?: number; projectId?: string; clipId?: string } = {}
+    options: { timeoutMs?: number; projectId?: string; clipId?: string; snapshotOut?:{receipt?:SourceObjectReceipt} } = {}
   ): Promise<'local_fallback' | 'cache_hit' | 'downloaded'> {
     if (!sourceStoragePath) {
       throw new AppError('Source storage path is missing for clip.', 400, 'SOURCE_PATH_MISSING');
     }
 
+    if(options.snapshotOut)delete options.snapshotOut.receipt;
     // 1. Local filesystem fallback check
     const candidatePaths = [
       sourceStoragePath,
@@ -409,26 +542,44 @@ export class ClipRenderService {
       }
     } catch {}
 
-    const hash = crypto.createHash('sha256').update(sourceStoragePath).digest('hex');
+    // A path identifies an object location, not immutable source bytes. Recheck
+    // its validator before reusing disk cache; unversioned objects are fetched.
+    const snapshot = await headObject('source',sourceStoragePath);
+    const validator = snapshot.etag && !snapshot.etag.startsWith('W/') ? snapshot.etag : undefined;
+    const hash = crypto.createHash('sha256').update(JSON.stringify([sourceStoragePath,validator || crypto.randomUUID(),snapshot.size])).digest('hex');
     const cachedFile = path.join(cacheDir, `${hash}.mp4`);
 
     try {
-      if (fs.existsSync(cachedFile) && fs.statSync(cachedFile).size > 0) {
-        logger.info(`[ClipRender] Reused cached source video: ${cachedFile}`);
-        ClipRenderService.placeSourceFile(cachedFile, targetLocalPath);
-        return 'cache_hit';
+      if (validator && fs.existsSync(cachedFile) && fs.statSync(cachedFile).size === snapshot.size && snapshot.size > 0) {
+        const receipt=JSON.parse(fs.readFileSync(cachedFile+'.receipt.json','utf8'));
+        if(sourceObjectReceiptMatches(receipt,sourceStoragePath,snapshot,await computeFileStreamSha256(cachedFile))){
+          logger.info(`[ClipRender] Reused cached source video: ${cachedFile}`);
+          ClipRenderService.placeSourceFile(cachedFile, targetLocalPath);
+          if(options.snapshotOut)options.snapshotOut.receipt=receipt;
+          return 'cache_hit';
+        }
       }
     } catch {}
 
     // 3. Strict Download from R2 with Timeout and Atomic Cache Placement
     const downloadTimeout = Math.max(options.timeoutMs || 120000, 120000);
-    const stagingFile = path.join(cacheDir, `${hash}.tmp.${Date.now()}`);
+    const stagingFile = path.join(cacheDir, `${hash}.tmp.${crypto.randomUUID()}`);
 
     try {
-      await downloadObjectToFile('source', sourceStoragePath, stagingFile, { timeoutMs: downloadTimeout });
+      const downloaded=await downloadObjectToFile('source', sourceStoragePath, stagingFile, { timeoutMs: downloadTimeout,requireSnapshotReceipt:true });
+      const after = await headObject('source',sourceStoragePath);
+      if (after.size !== snapshot.size || after.etag !== snapshot.etag || after.versionId !== snapshot.versionId) {
+        throw new AppError('Source object changed while preparing the render. Retry with the current source.',409,'SOURCE_VERSION_CHANGED');
+      }
 
       if (!fs.existsSync(stagingFile) || fs.statSync(stagingFile).size === 0) {
         throw new AppError('Downloaded source file is empty.', 500, 'EMPTY_SOURCE_FILE');
+      }
+
+      if (!validator) {
+        ClipRenderService.placeSourceFile(stagingFile,targetLocalPath);
+        fs.unlinkSync(stagingFile);
+        return 'downloaded';
       }
 
       // Atomically move staging file into cache
@@ -439,6 +590,12 @@ export class ClipRenderService {
         try { fs.unlinkSync(stagingFile); } catch {}
       }
 
+      if(downloaded.sourceReceipt&&sourceObjectReceiptMatches(downloaded.sourceReceipt,sourceStoragePath,snapshot)){
+        const receiptStage=cachedFile+'.receipt.'+crypto.randomUUID()+'.tmp';
+        fs.writeFileSync(receiptStage,JSON.stringify(downloaded.sourceReceipt));
+        fs.renameSync(receiptStage,cachedFile+'.receipt.json');
+        if(options.snapshotOut)options.snapshotOut.receipt=downloaded.sourceReceipt;
+      }
       ClipRenderService.placeSourceFile(cachedFile, targetLocalPath);
       logger.info(`[ClipRender] Downloaded and cached source video to ${cachedFile}`);
       return 'downloaded';
@@ -453,7 +610,10 @@ export class ClipRenderService {
   /**
    * Executes the real FFmpeg cut, reframe, encode, and storage upload pipeline.
    */
-  public static async renderClipJob(
+  public static async renderClipJob(clipId:string,userId:string,existingJobId?:string):Promise<void>{
+    return workLifecycle.run('clip-render',()=>this.executeRenderClipJob(clipId,userId,existingJobId));
+  }
+  private static async executeRenderClipJob(
     clipId: string,
     userId: string,
     existingJobId?: string
@@ -464,6 +624,9 @@ export class ClipRenderService {
       throw err;
     }
 
+    // Execution is never admission. Every producer must commit a job first.
+    if(!existingJobId||!isValidUUID(existingJobId))throw new AppError('A committed render job ID is required.',409,'RENDER_JOB_REQUIRED');
+
     // Fetch clip and verify ownership
     const { data: clip, error: clipErr } = await dataRepository
       .from('clips')
@@ -472,11 +635,16 @@ export class ClipRenderService {
       .eq('user_id', userId)
       .maybeSingle();
 
-    if (clipErr || !clip) {
+    // A failed read is not evidence that the clip was deleted. Preserve the
+    // repository code so the sweep can use its bounded pre-lease retry path.
+    if (clipErr) throw Object.assign(new Error(clipErr.message), { code: clipErr.code || 'DATABASE_UNAVAILABLE' });
+    if (!clip) {
       const err = new Error('Clip not found or access denied.');
       (err as any).code = 'CLIP_NOT_FOUND';
       throw err;
     }
+
+    if((clip as any).editor_project_sync_pending)throw new AppError('Editor save is incomplete. Save again before rendering.',409,'EDITOR_SYNC_PENDING');
 
     // Concurrency check on DB state (allow recovery if stuck > 15m)
     const isStale =
@@ -489,65 +657,28 @@ export class ClipRenderService {
 
     // Distributed worker and lease identification
     const workerId = `worker_${process.pid}_${crypto.randomBytes(4).toString('hex')}`;
-    const RENDER_LOCK_TIMEOUT_MS = 15 * 60 * 1000; // 15 minutes stale lease recovery
+    const attemptId=crypto.randomUUID();
+    const expectedClipVersion={renderVersion:Number(clip.render_version||1),editorVersion:Number(clip.editor_version||1)};
     const now = new Date();
-    const staleCutoff = new Date(now.getTime() - RENDER_LOCK_TIMEOUT_MS);
 
-    let jobId = existingJobId;
+    const jobId = existingJobId;
     const db = await getMongoDb();
     const renderJobsCol = db.collection('render_jobs');
 
-    // Ensure a render job exists in MongoDB
-    if (!jobId) {
-      const existingJob = await renderJobsCol.findOne({ clip_id: clipId, user_id: userId }, { sort: { created_at: -1 } });
-      if (existingJob) {
-        jobId = existingJob.id;
-      } else {
-        const newId = crypto.randomUUID();
-        await renderJobsCol.insertOne({
-          id: newId,
-          clip_id: clipId,
-          user_id: userId,
-          status: 'queued',
-          progress: 0,
-          stage: 'queued',
-          attempts: 0,
-          max_attempts: 3,
-          worker_id: null,
-          locked_at: null,
-          created_at: now,
-          updated_at: now,
-        });
-        jobId = newId;
-      }
-    }
-
     // Atomic distributed lease acquisition:
     // Claim only if queued OR processing with an expired stale lock
-    const claimedJob = await renderJobsCol.findOneAndUpdate(
-      {
-        id: jobId,
-        $or: [
-          { status: 'queued' },
-          { status: 'processing', locked_at: { $lt: staleCutoff } },
-        ],
-      },
-      {
-        $set: {
-          status: 'processing',
-          stage: 'downloading',
-          worker_id: workerId,
-          locked_at: now,
-          started_at: now,
-          updated_at: now,
-        },
-        $inc: { attempts: 1 },
-      },
-      { returnDocument: 'after' }
-    );
+    const claim=await claimRenderLease(db,{jobId:jobId!,clipId,userId,workerId,...expectedClipVersion},now,await getMongoClient());
+    // Inline launches and sweeps share ordering. An out-of-turn job remains
+    // queued with no acquired attempt or pre-lease failure. Slot release nudges
+    // the drain after this inline reservation is gone.
+    if(claim?.status==='deferred'){logger.info(`[ClipRender] Fair queue deferred job ${jobId}`);return;}
+    const claimedJob=claim?.status==='claimed'?claim.job:null;
 
     if (!claimedJob) {
-      const currentJob = await renderJobsCol.findOne({ id: jobId });
+      const currentJob = await renderJobsCol.findOne({ id: jobId,clip_id:clipId,user_id:userId });
+      if (currentJob?.admission_version!=null && (currentJob.admission_version!==1 || currentJob.render_version!==expectedClipVersion.renderVersion || currentJob.editor_version!==expectedClipVersion.editorVersion)) {
+        throw new AppError('Queued render inputs changed. Start a fresh render.',409,'RENDER_INPUT_CHANGED');
+      }
       if (currentJob?.status === 'completed') {
         logger.info(`[ClipRender] Clip ${clipId} is already rendered and completed.`);
         return;
@@ -557,29 +688,27 @@ export class ClipRenderService {
       throw err;
     }
 
+    if(reservedRenderSlots.has(clipId))leasedRenderSlots.add(clipId);
     activeRenderSet.add(clipId);
 
     // Heartbeat timer to renew lease during long rendering operations
-    const heartbeatTimer = setInterval(async () => {
-      try {
-        await db.collection('render_jobs').updateOne(
-          { id: jobId, worker_id: workerId },
-          { $set: { locked_at: new Date(), updated_at: new Date() } }
-        );
-      } catch (hbErr: any) {
-        logger.warn(`[ClipRender] Heartbeat failed for job ${jobId}: ${hbErr.message}`);
-      }
-    }, 15000);
+    const renderCancellation=new AbortController();
+    const heartbeatTimer = setInterval(() => {void workLifecycle.run('render-heartbeat',async()=>{
+      const renewed=await renewRenderLeaseForCv(db,{jobId:jobId!,clipId,userId,workerId},renderCancellation);
+      if(!renewed)logger.warn('[ClipRender] Lease renewal unverified; supervised CV cancelled',{jobId});
+    }).catch(error=>{renderCancellation.abort(Object.assign(Error('Render heartbeat stopped.'),{code:'FENCING_TOKEN_MISMATCH',cause:error}));});},15000);
     heartbeatTimer.unref();
 
     const uniqueTag = `${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
     const tempDir = path.join(os.tmpdir(), `vireo-render-${clipId}-${uniqueTag}`);
 
+    let expectedEditorProject:EditorRenderSnapshot|null|undefined;
     try {
+      await assertSelectionSourceCurrent(userId,clip.project_id,(clip as any).selection_source_receipt,clip.source_storage_path);
       fs.mkdirSync(tempDir, { recursive: true });
 
       // Update stage: downloading (5%)
-      await ClipRenderService.updateJobStage(jobId, clipId, 'downloading', 5, 'rendering', workerId);
+      await ClipRenderService.updateJobStage(jobId, clipId, 'downloading', 5, 'rendering', workerId,expectedClipVersion);
 
       // 1. Download private source video
       const sourcePath = path.join(tempDir, 'source.mp4');
@@ -592,14 +721,21 @@ export class ClipRenderService {
         sourcePath: clip.source_storage_path,
       });
 
+      const sourceSnapshot:{receipt?:SourceObjectReceipt}={};
       await ClipRenderService.ensureSourceVideo(clip.source_storage_path, sourcePath, {
+        snapshotOut:sourceSnapshot,
         timeoutMs,
         projectId: clip.project_id,
         clipId,
       });
 
+      const sourceSha256 = await computeFileStreamSha256(sourcePath);
+      if (sourceSha256 !== (clip as any).selection_source_receipt?.source_receipt?.sha256) {
+        throw new AppError('Downloaded source bytes do not match the source used for selection. Export stopped.',409,'TRANSCRIPT_SOURCE_REVIEW_REQUIRED');
+      }
+
       // 2. FFmpeg cut, manual framing, ASS subtitles, text overlay, and MP4 encode
-      await ClipRenderService.updateJobStage(jobId, clipId, 'cutting', 10, 'rendering', workerId);
+      await ClipRenderService.updateJobStage(jobId, clipId, 'cutting', 10, 'rendering', workerId,expectedClipVersion);
 
       const trimStart = Number(clip.trim_start_offset || 0);
       const trimEnd = Number(clip.trim_end_offset || 0);
@@ -609,13 +745,59 @@ export class ClipRenderService {
 
       // Speaker-following guarantee: generate the smart-reframe track on demand
       // so active-speaker framing works out of the box.
-      await ClipRenderService.ensureReframeTrackAtRender(clip, sourcePath, jobId);
+      await ClipRenderService.ensureReframeTrackAtRender(clip, sourcePath, jobId, sourceSha256, sourceSnapshot.receipt,workerId,expectedClipVersion,renderCancellation.signal);
+      if(renderCancellation.signal.aborted)throw renderCancellation.signal.reason;
+      if(config.pendingHookInitialization){
+        const pending=await db.collection('pending_hook_initializations').findOne({clip_id:clipId,user_id:userId,state:{$in:['pending','completed']},job_id:jobId});
+        if(pending){
+          const baseline=await db.collection('editor_projects').findOne({clip_id:clipId,user_id:userId});
+          let completion;
+          if(pending.state==='completed')completion=await recoverPendingHookCompletion(await getMongoClient(),db,{userId,clipId,jobId:jobId!,workerId});
+          else if(baseline){
+            const track=await SmartReframeService.getReframeTrack(clipId,userId,sourceSha256,true);
+            const review=ProEditorService.prepareFreshHookPictureBand(baseline as any,clip,track);
+            completion=await completePendingHookInitialization(await getMongoClient(),db,{userId,clipId,jobId:jobId!,workerId,clip,baseline,review});
+          }
+          if(completion?.editorVersion){
+            expectedClipVersion.editorVersion=completion.editorVersion;
+            clip.editor_version=completion.editorVersion;
+            claimedJob.editor_version=completion.editorVersion;
+            claimedJob.editor_project_snapshot=completion.editorProject;
+          }
+        }
+      }
 
       // Shared reframing decision (Quick path filter + Pro per-slice context).
-      const reframeDecision = await ClipRenderService.resolveReframeDecision(clip, durationSec);
+      // Export resolution: requested tier from the clip (set by the export
+      // dialog), lowered only when the source cannot carry it.
+      const srcDims = await ClipRenderService.probeSourceDimensions(sourcePath);
+      const resolution = resolveEffectiveResolution(
+        parseRenderResolution((clip as any).render_resolution),
+        clip.aspect_ratio as string,
+        srcDims?.width,
+        srcDims?.height
+      );
+      const canvasScale = resolution.scale;
+      const outputCanvas = { width: resolution.width, height: resolution.height };
+      let expectedCanvas = outputCanvas;
+      logger.info(
+        `[ClipRender] Resolution for clip ${clipId}: requested=${resolution.requested} effective=${resolution.effective} ` +
+        `canvas=${outputCanvas.width}x${outputCanvas.height} source=${srcDims ? `${srcDims.width}x${srcDims.height}` : 'unknown'}` +
+        (resolution.warning ? ` WARNING: ${resolution.warning}` : '')
+      );
+      // Source pixels can contain captions independently of the generated cue
+      // layer. Record bounded evidence, never silently disable the user's style.
+      const sourceSubtitleReview = await BurnedSubtitleService.reviewVideo({sourcePath,start:startSec,duration:durationSec,sourceSha256,tempDirectory:tempDir,sourceWidth:srcDims?.width,sourceHeight:srcDims?.height,signal:renderCancellation.signal});
+      // Bind review to the same analysis bytes/span before preview/export plan
+      // selection. Never attach it to another version or a differently trimmed source.
+      await db.collection('reframe_tracks').updateMany({clip_id:clipId,user_id:userId,status:'ready',
+        'metadata.analyzed_source_sha256':sourceSha256,'metadata.analyzed_source_start':startSec,
+        'metadata.analyzed_source_end':Number((startSec+durationSec).toFixed(6))},
+        {$set:{'metadata.source_subtitle_review':sourceSubtitleReview}});
+      const reframeDecision = await ClipRenderService.resolveReframeDecision(clip, durationSec, canvasScale, sourceSha256, srcDims);
       const cropFilter = reframeDecision.cropFilter;
       const actualReframeMode = reframeDecision.mode;
-      const reframeMetadata = reframeDecision.metadata;
+      const reframeMetadata = {...reframeDecision.metadata,source_subtitle_review:sourceSubtitleReview};
 
       const videoFilters: string[] = [cropFilter];
 
@@ -625,14 +807,21 @@ export class ClipRenderService {
       let hasCustomProTracks = false;
       let editorProject: any = null;
       let editorProjectExists = false;
+      let savedEditorProject:any=null;
       try {
-        const { data: proj } = await dataRepository
+        const { data: proj, error:projectReadError } = await dataRepository
           .from('editor_projects')
           .select('*')
           .eq('clip_id', clipId)
           .eq('user_id', userId)
           .maybeSingle();
 
+        if(projectReadError)throw projectReadError;
+        savedEditorProject=proj;
+        expectedEditorProject=editorRenderSnapshot(proj);
+        if(claimedJob.admission_version===1&&JSON.stringify(claimedJob.editor_project_snapshot)!==JSON.stringify(expectedEditorProject))throw new AppError('Saved editor changed after render admission. Start a fresh render.',409,'RENDER_INPUT_CHANGED');
+        const bound=await db.collection('render_jobs').updateOne({id:jobId,clip_id:clipId,user_id:userId,worker_id:workerId,status:'processing'},{$set:{editor_project_snapshot:expectedEditorProject}});
+        if(bound.matchedCount!==1)throw new AppError('Render lease was expired or claimed by another worker.',409,'FENCING_TOKEN_MISMATCH');
         if (proj && Array.isArray(proj.tracks)) {
           editorProjectExists = true;
           hasCustomProTracks = ClipRenderService.hasCustomProEdits(proj, clip);
@@ -641,12 +830,12 @@ export class ClipRenderService {
           }
         }
       } catch (err: any) {
-        logger.warn(`[ClipRender] Error checking EditorProject for clip ${clipId}: ${err.message}`);
+        throw err;
       }
 
       // ASS Subtitles burn-in
       if (clip.caption_enabled !== false) {
-        await ClipRenderService.updateJobStage(jobId, clipId, 'preparing_captions', 12, 'rendering');
+        await ClipRenderService.updateJobStage(jobId, clipId, 'preparing_captions', 12, 'rendering',workerId,expectedClipVersion);
         const assPath = path.join(tempDir, 'subtitles.ass');
         try {
           // Blur-fit layouts letterbox the source; anchor bottom captions to
@@ -667,19 +856,10 @@ export class ClipRenderService {
               : undefined;
           let proBlurSourceWidth: number | undefined;
           let proBlurSourceHeight: number | undefined;
-          if (proPrimaryCropMode === 'blur' && !reframeDecision.track) {
-            try {
-              const { stdout } = await execFileAsync('ffprobe', [
-                '-v', 'error', '-select_streams', 'v:0',
-                '-show_entries', 'stream=width,height', '-of', 'json', sourcePath,
-              ]);
-              const st = ((JSON.parse(stdout) as any).streams || [])[0] || {};
-              proBlurSourceWidth = Number(st.width) || undefined;
-              proBlurSourceHeight = Number(st.height) || undefined;
-            } catch {
-              // Degrade to the default caption position, matching the policy of
-              // the other probe sites in this file.
-            }
+          if (editorProject && !reframeDecision.track) {
+            const dimensions = await ClipRenderService.probeSourceDimensions(sourcePath);
+            proBlurSourceWidth = dimensions?.width;
+            proBlurSourceHeight = dimensions?.height;
           }
           const blurFitStage =
             reframeDecision.layoutMode === 'blur' ||
@@ -726,19 +906,25 @@ export class ClipRenderService {
               : undefined;
           const captionResult = await CaptionService.generateCaptionsForClip({
             clip,
+            editorProjectSnapshot:savedEditorProject,
             targetAspectRatio: clip.aspect_ratio as ClipAspectRatio,
             outputPath: assPath,
             bandAnchorPositionY,
+            sourceWidth: reframeDecision.track?.source_width ?? proBlurSourceWidth,
+            sourceHeight: reframeDecision.track?.source_height ?? proBlurSourceHeight,
+            sceneLayoutFallback: reframeDecision.layoutMode,
+            automaticSceneWindows: editorProject ? ProEditorService.captionSceneWindows(editorProject,{mode:reframeDecision.mode,layoutMode:reframeDecision.layoutMode,track:reframeDecision.track,clipStartSec:startSec,cropConfig:clip.crop_config,aspectRatio:clip.aspect_ratio,sourceSha256,sourceAssetId:clip.id,sourceStoragePath:clip.source_storage_path,decodedSource:srcDims,canvasScale}) : (reframeDecision.metadata as any)?.caption_windows,
             speakerSplit,
           });
 
-          if (captionResult.cues.length > 0 && fs.existsSync(assPath)) {
+          if (verifiedCaptionAssPath(captionResult,assPath)) {
             const safeAss = assPath.replace(/\\/g, '/').replace(/:/g, '\\\\:');
-            videoFilters.push(`ass=${safeAss}`);
+            videoFilters.push(`ass=${safeAss}${assFontsDirArg()}`);
             logger.info(`[ClipRender] Burning ${captionResult.cues.length} caption cues using style "${clip.caption_style || 'clean'}"`);
           }
         } catch (capErr: any) {
-          logger.warn(`Failed to generate ASS subtitles for clip ${clipId}: ${capErr.message}. Rendering without subtitles.`);
+          // Requested captions are part of the output contract, not a best-effort overlay.
+          throw capErr;
         }
       }
 
@@ -761,7 +947,7 @@ export class ClipRenderService {
         // ffmpeg 5, and per-line filters center each line exactly anyway.
         const lines = headline.text.split('\n');
         const style =
-          'fontcolor=white:borderw=3:bordercolor=black@0.9:shadowcolor=black@0.6:shadowx=0:shadowy=2';
+          `fontcolor=white:borderw=${Math.max(1, Math.round(3 * canvasScale))}:bordercolor=black@0.9:shadowcolor=black@0.6:shadowx=0:shadowy=${Math.max(1, Math.round(2 * canvasScale))}`;
         const enable =
           headline.durationSec > 0 ? `:enable='lt(t,${headline.durationSec.toFixed(2)})'` : '';
         // Hook placement away from faces/captions (OpenShorts). The auto
@@ -777,7 +963,7 @@ export class ClipRenderService {
           ? windowKeyframes.reduce((acc: number, k: any) => acc + k.centerY, 0) / windowKeyframes.length
           : undefined;
         const canvasH = clip.aspect_ratio === '16:9' || clip.aspect_ratio === '1:1' ? 1080 : 1920;
-        const placement = ClipRenderService.resolveHeadlinePlacement({
+        const placement = clip.auto_hook_title_enabled===true ? {yBase:150,zone:'top',reason:'configure_auto_hook_top'} : ClipRenderService.resolveHeadlinePlacement({
           captionPosition: (clip.caption_position as any) || 'bottom',
           canvasHeight: canvasH,
           faceCenterY01,
@@ -792,9 +978,9 @@ export class ClipRenderService {
           const linePath = path.join(tempDir, `headline-${idx}.txt`);
           fs.writeFileSync(linePath, line, 'utf8');
           const safeLine = linePath.replace(/\\/g, '/').replace(/:/g, '\\:');
-          const y = firstY + idx * (headline.fontSize + 8);
+          const y = Math.round((firstY + idx * (headline.fontSize + 8)) * canvasScale);
           videoFilters.push(
-            `drawtext=textfile='${safeLine}':${style}:fontsize=${headline.fontSize}:x=(w-text_w)/2:y=${y}${enable}`
+            `drawtext=textfile='${safeLine}':${style}:fontsize=${Math.round(headline.fontSize * canvasScale)}:x=(w-text_w)/2:y=${y}${enable}`
           );
         });
       } else if (clip.overlay_config?.enabled && clip.overlay_config?.text) {
@@ -808,13 +994,13 @@ export class ClipRenderService {
         if (safeText) {
           const pos = clip.overlay_config.position || 'top';
           const size = clip.overlay_config.size || 'md';
-          const fontSize = size === 'sm' ? 36 : size === 'lg' ? 60 : 46;
-          let yExpr = '120';
+          const fontSize = Math.round((size === 'sm' ? 36 : size === 'lg' ? 60 : 46) * canvasScale);
+          let yExpr = String(Math.round(120 * canvasScale));
           if (pos === 'center') yExpr = '(h-text_h)/2';
-          else if (pos === 'bottom') yExpr = 'h-text_h-260';
+          else if (pos === 'bottom') yExpr = `h-text_h-${Math.round(260 * canvasScale)}`;
 
           videoFilters.push(
-            `drawtext=text='${safeText}':fontcolor=white:fontsize=${fontSize}:box=1:boxcolor=black@0.65:boxborderw=10:x=(w-text_w)/2:y=${yExpr}`
+            `drawtext=text='${safeText}':fontcolor=white:fontsize=${fontSize}:box=1:boxcolor=black@0.65:boxborderw=${Math.round(10 * canvasScale)}:x=(w-text_w)/2:y=${yExpr}`
           );
         }
       }
@@ -822,7 +1008,7 @@ export class ClipRenderService {
       // Phase F: Authoritative Server-Side Watermark Enforcement
       const watermarkRequired = await WatermarkService.shouldWatermark(userId);
       if (watermarkRequired) {
-        videoFilters.push(WatermarkService.getFfmpegFilterString());
+        videoFilters.push(WatermarkService.getFfmpegFilterString({ canvasScale }));
         logger.info(`[ClipRender] Watermark enforced for user ${userId} on clip ${clipId}`);
       }
 
@@ -842,21 +1028,32 @@ export class ClipRenderService {
       let expectedDurationSec = durationSec;
       if (hasCustomProTracks && editorProject) {
         logger.info(`[ClipRender] Compiling and executing multi-track EditorProject graph for clip ${clipId}`);
+        editorProject=ProEditorService.prepareTrackerHandoffs(editorProject,{track:reframeDecision.track,clipStartSec:startSec,cropConfig:clip.crop_config});
+        editorProject=expandSceneLayoutProject(editorProject);
+        editorProject=suppressStaleCaptionEmojis(editorProject);
+        assertRenderAssetOwnership(editorProject, tempDir);
         await ProEditorService.preloadRemoteOverlayAssets(editorProject, tempDir);
-        const videoTrackItems = editorProject.tracks
-          ?.filter((t: any) => t.type === 'VIDEO' && !t.hidden)
-          ?.flatMap((t: any) => t.items || []) || [];
-        const isMultiSlice = videoTrackItems.length > 1;
+        assertRenderAssetOwnership(editorProject, tempDir);
+        assertRenderAssetsMaterialized(editorProject, tempDir);
+        const videoTrackItems = primaryVisibleVideoItems<EditorTrackItem>(editorProject);
+        const isMultiSlice = usesGeneratedSliceGraph(videoTrackItems,editorProject.canvas.duration);
         // Single-slice renders seek the input; the loudnorm measurement pass must
         // apply the same seek so it measures the exact audio window being rendered.
+        // A layout choice must never change the selected source interval.
+        // Manual Fit/Fill/Split/panels use the same input content as Auto.
+        const singleItem = !isMultiSlice ? videoTrackItems[0] : undefined;
+        const sourceClockWindow = singleItemSourceWindow(singleItem,startSec,Number(editorProject.canvas.duration||durationSec));
+        const candidateSourceStart = sourceClockWindow?.sourceStart ?? startSec;
+        const candidateSourceDuration = sourceClockWindow?.sourceDuration ?? durationSec;
         const inputSeekArgs = !isMultiSlice
-          ? ['-ss', startSec.toFixed(3), '-t', durationSec.toFixed(3)]
+          ? ['-ss', candidateSourceStart.toFixed(3), '-t', candidateSourceDuration.toFixed(3)]
           : [];
         // Two-pass loudness normalization: measures dialogue audio first (audio-only
         // pass), then compiles with linear loudnorm when feasible, or a pre-rendered
         // dynamic-normalized dialogue WAV when peak/range-limited. Throws
         // LoudnormNormalizationError only for degenerate/silent measurements.
-        const graph = await ProEditorService.compileRenderGraphWithNormalization(
+        const storedPlan=clip.crop_config?.mode==='smart' ? storedScenePlanWindow(editorProject,clip,reframeDecision.track,sourceSha256) : null;
+        let graph = await ProEditorService.compileRenderGraphWithNormalization(
           editorProject,
           sourcePath,
           outputPath,
@@ -864,10 +1061,16 @@ export class ClipRenderService {
           {
             aspectRatio: clip.aspect_ratio as ClipAspectRatio,
             cropConfig: clip.crop_config || null,
-            clipStartSec: startSec,
-            mode: actualReframeMode,
+            clipStartSec: storedPlan?.sourceAnchor ?? startSec,
+            decodedSource: srcDims,
+            sourceHasAudio: srcDims?.hasAudio,
+            sourceStoragePath: clip.source_storage_path,
+            sourceSha256,
+            sourceAssetId: clip.id,
+            mode: storedPlan ? 'smart' : actualReframeMode,
             layoutMode: reframeDecision.layoutMode,
-            track: reframeDecision.track,
+            track: storedPlan?.track ?? reframeDecision.track,
+            canvasScale,
           },
           inputSeekArgs
         );
@@ -876,11 +1079,21 @@ export class ClipRenderService {
         // beyond it stalls ffmpeg on buffer backpressure until it is killed
         // (reproduced locally). Clamp the output duration to the input window.
         const canvasDuration = Number((editorProject.canvas?.duration || durationSec).toFixed(3));
-        const renderDuration = !isMultiSlice ? Math.min(canvasDuration, durationSec) : canvasDuration;
+        const renderDuration = !isMultiSlice ? Math.min(canvasDuration, sourceClockWindow?.outputDuration ?? durationSec) : canvasDuration;
         expectedDurationSec = renderDuration;
+        if (graph.canvas) expectedCanvas = graph.canvas;
+
+        const stagedDeadline=config.clipRenderSliceStagingQualification?Date.now()+timeoutMs:undefined;
+        const preparedSlices=config.clipRenderSliceStagingQualification
+          ? await prepareSliceRender(graph,{parentDirectory:tempDir,timeoutMs:Math.min(timeoutMs,120000),ffmpegPath:ffmpegBin}) : null;
+        if(config.clipRenderSliceStagingQualification&&!preparedSlices)throw new AppError('This graph is outside the bounded slice-render qualification scope.',422,'STAGED_RENDER_UNSUPPORTED');
+        if(preparedSlices){
+          graph=preparedSlices.finalGraph;
+          logger.info(`[ClipRender] Qualification slice staging prepared ${preparedSlices.intermediateBytes} bytes; sampled child peak ${preparedSlices.peakRssKiB} KiB`);
+        }
 
         if (watermarkRequired) {
-          const wmFilter = WatermarkService.getFfmpegFilterString();
+          const wmFilter = WatermarkService.getFfmpegFilterString({ canvasScale });
           const nextLabel = '[v_watermarked]';
           graph.filterComplex.push(`${graph.videoMap}${wmFilter}${nextLabel}`);
           graph.videoMap = nextLabel;
@@ -894,6 +1107,7 @@ export class ClipRenderService {
             const ffmpegArgs = [
               '-y',
               ...encoderFlags.initArgs,
+              ...ffmpegThreadArgs(),
               ...inputSeekArgs,
               ...graph.inputArgs,
               ...scriptExec.args,
@@ -901,6 +1115,7 @@ export class ClipRenderService {
               '-map', graph.audioMap,
               ...encoderFlags.videoCodecArgs,
               ...encoderFlags.qualityArgs,
+              ...ffmpegEncoderThreadArgs(),
               '-c:a', 'aac',
               '-b:a', '128k',
               '-movflags', '+faststart',
@@ -908,12 +1123,26 @@ export class ClipRenderService {
               outputPath,
             ];
 
-            await execFileAsync(ffmpegBin, ffmpegArgs, { timeout: timeoutMs });
+            try {
+              const remaining=stagedDeadline===undefined?timeoutMs:stagedDeadline-Date.now();
+              if(remaining<=0)throw new AppError('Bounded staged render deadline exceeded.',504,'RENDER_TIMEOUT');
+              await ClipRenderService.executeEncoderProcess(ffmpegBin,ffmpegArgs,remaining,renderCancellation.signal);
+            } catch (err: any) {
+              const detail = String(err?.stderr || '').trim().split('\n').slice(-12).join('\n');
+              if (detail) err.message = `${err.message}\nffmpeg stderr: ${detail}`;
+              throw err;
+            }
           });
+        } catch(error:any){
+          if(error?.code==='PROCESS_STOP_UNVERIFIED')quarantineRenderSlot(clipId);
+          throw error;
         } finally {
-          await scriptExec.cleanup();
+          if(!quarantinedRenderSlots.has(clipId)){
+            await scriptExec.cleanup();
+            preparedSlices?.cleanup();
+          }
         }
-        await ClipRenderService.updateJobProgress(jobId, 85, 'encoding');
+        await ClipRenderService.updateJobProgress(jobId, 85, 'encoding',workerId);
       } else {
         const audioGraph = ClipRenderService.compileQuickClipAudioGraph({
           durationSec,
@@ -924,7 +1153,7 @@ export class ClipRenderService {
 
         if (audioGraph.hasBackgroundMusic && !clip.muted) {
           logger.info(`[ClipRender] Executing Quick Clips render with background music and ducking: ${audioGraph.musicPath}`);
-          await ClipRenderService.updateJobProgress(jobId, 25, 'encoding');
+          await ClipRenderService.updateJobProgress(jobId, 25, 'encoding',workerId);
 
           const fullFilterComplex = [
             composeQuickVideoGraph(videoFilters).graph,
@@ -936,6 +1165,7 @@ export class ClipRenderService {
               '-nostdin',
               '-y',
               ...encoderFlags.initArgs,
+              ...ffmpegThreadArgs(),
               '-ss', startSec.toFixed(3),
               '-t', durationSec.toFixed(3),
               '-i', sourcePath,
@@ -945,6 +1175,7 @@ export class ClipRenderService {
               '-map', audioGraph.audioMap,
               ...encoderFlags.videoCodecArgs,
               ...encoderFlags.qualityArgs,
+              ...ffmpegEncoderThreadArgs(),
               '-c:a', 'aac',
               '-b:a', '128k',
               '-pix_fmt', 'yuv420p',
@@ -953,16 +1184,30 @@ export class ClipRenderService {
               outputPath,
             ];
 
-            await execFileAsync(ffmpegBin, ffmpegArgs, { timeout: timeoutMs });
+            try {
+              await ClipRenderService.executeEncoderProcess(ffmpegBin,ffmpegArgs,timeoutMs,renderCancellation.signal);
+            } catch (err: any) {
+              const detail = String(err?.stderr || '').trim().split('\n').slice(-12).join('\n');
+              if (detail) err.message = `${err.message}\nffmpeg stderr: ${detail}`;
+              throw err;
+            }
           });
-          await ClipRenderService.updateJobProgress(jobId, 85, 'encoding');
+          await ClipRenderService.updateJobProgress(jobId, 85, 'encoding',workerId);
         } else {
           await new Promise<void>((resolve, reject) => {
           let isResolved = false;
           let lastProgressUpdate = 0;
+          const reportProgress=(timemark:string)=>{
+            const now=Date.now();if(now-lastProgressUpdate<=1500)return;
+            lastProgressUpdate=now;
+            const currentSec=parseTimemarkToSeconds(timemark);
+            const clampedProgress=Math.min(85,Math.max(15,15+Math.round((currentSec/durationSec)*70)));
+            void ClipRenderService.updateJobProgress(jobId, clampedProgress, 'encoding',workerId).catch(()=>{});
+          };
 
           const videoGraph = composeQuickVideoGraph(videoFilters);
           const cmd = ffmpeg(sourcePath)
+            .inputOptions(ffmpegThreadArgs())
             .setStartTime(startSec)
             .setDuration(durationSec);
           // -filter_complex disables ffmpeg's default stream selection, so the
@@ -986,6 +1231,7 @@ export class ClipRenderService {
           }
 
           const outputOpts = [
+            ...ffmpegEncoderThreadArgs(),
             '-pix_fmt yuv420p',
             `-preset ${config.renderPreset}`,
             '-crf', '22',
@@ -1004,7 +1250,19 @@ export class ClipRenderService {
           .output(outputPath);
 
 
-          // Explicit timeout enforcement
+          // Keep fluent's existing argv construction, but own the Linux
+          // encoder process group instead of settling immediately after kill.
+          if(process.platform==='linux'){
+            let progressTail='';
+            void ClipRenderService.executeFluentEncoder(cmd,ffmpegBin,timeoutMs,renderCancellation.signal,chunk=>{
+              progressTail=(progressTail+chunk).slice(-2048);
+              const times=[...progressTail.matchAll(/time=(\d+:\d+:\d+(?:\.\d+)?)/g)];
+              const last=times[times.length-1];if(last)reportProgress(last[1]);
+            }).then(()=>resolve(),reject);
+            return;
+          }
+
+          // Explicit timeout enforcement for the unchanged non-Linux path.
           const timer = setTimeout(() => {
             if (!isResolved) {
               isResolved = true;
@@ -1018,17 +1276,7 @@ export class ClipRenderService {
           }, timeoutMs);
 
           // Progress listener
-          cmd.on('progress', (progress) => {
-            const now = Date.now();
-            if (now - lastProgressUpdate > 1500) {
-              lastProgressUpdate = now;
-              const currentSec = parseTimemarkToSeconds(progress.timemark);
-              const rawProgress = 15 + Math.round((currentSec / durationSec) * 70);
-              const clampedProgress = Math.min(85, Math.max(15, rawProgress));
-
-              ClipRenderService.updateJobProgress(jobId, clampedProgress, 'encoding').catch(() => {});
-            }
-          });
+          cmd.on('progress',progress=>reportProgress(progress.timemark));
 
           cmd.on('end', () => {
             if (!isResolved) {
@@ -1064,39 +1312,61 @@ export class ClipRenderService {
       }
 
       // Output validation gate: streams + duration must match what was requested.
-      await ClipRenderService.validateRenderedOutput(outputPath, expectedDurationSec, { expectAudio: !clip.muted });
+      const outputDims = await ClipRenderService.validateRenderedOutput(outputPath, expectedDurationSec, {
+        expectAudio: !clip.muted,
+        expectDimensions: expectedCanvas,
+      });
 
+      const encodedAudioReview = await reviewEncodedAudio(outputPath,Boolean(clip.muted),timeoutMs);
+      await assertSelectionSourceCurrent(userId,clip.project_id,(clip as any).selection_source_receipt,clip.source_storage_path);
       // 3. Upload rendered MP4 to storage with revision versioning
-      await ClipRenderService.updateJobStage(jobId, clipId, 'uploading', 90, 'uploading', workerId);
+      await ClipRenderService.updateJobStage(jobId, clipId, 'uploading', 90, 'uploading', workerId,expectedClipVersion);
 
       const renderedSize = (await fs.promises.stat(outputPath)).size;
       const renderVersion = Number(clip.render_version || 1);
-      const outputStoragePath = renderObjectKey(clip.user_id, clip.project_id, clip.id, renderVersion);
+      const outputStoragePath = renderAttemptObjectKey(clip.user_id, clip.project_id, clip.id, renderVersion,attemptId);
 
       logger.info(
         `[ClipRender] Uploading rendered MP4 v${renderVersion} (${(renderedSize / (1024 * 1024)).toFixed(2)} MB) to path: ${outputStoragePath}`
       );
       await uploadFile('clips', outputStoragePath, outputPath, renderedSize, 'video/mp4');
       const finalStoragePath = outputStoragePath;
+      const outputHead=await headObject('clips',finalStoragePath);
+      if(outputHead.size!==renderedSize||!outputHead.etag||outputHead.etag.startsWith('W/'))throw new AppError('Uploaded output identity cannot be verified.',503,'RENDER_OUTPUT_UNVERIFIED');
+      const outputHash=crypto.createHash('sha256');for await(const chunk of fs.createReadStream(outputPath))outputHash.update(chunk);
+      const outputReceipt={version:1,key:finalStoragePath,size:renderedSize,etag:outputHead.etag,...(outputHead.versionId?{version_id:outputHead.versionId}:{}),sha256:outputHash.digest('hex'),job_id:jobId,render_version:renderVersion,editor_version:Number(clip.editor_version||1),editor_project:expectedEditorProject};
 
       // Output verification guard: ensure deliverable exists before marking ready
       JobReliabilityService.verifyRequiredOutputs('clip_render', { output_storage_path: finalStoragePath });
 
-      // 4. Update clip status -> 'ready'
-      await dataRepository
-        .from('clips')
-        .update({
+      // Publish clip and job atomically. A stale upload has its own immutable
+      // attempt key and cannot overwrite the current worker's output bytes.
+      await commitUploadedRenderOutcome(await getMongoClient(),db,{jobId:jobId!,clipId,userId,workerId,renderVersion,editorVersion:Number(clip.editor_version||1),editorProject:expectedEditorProject},{
+        job:{output_artifact_receipt:outputReceipt,status:'completed',progress:100,stage:'completed',completed_at:new Date(),updated_at:new Date(),worker_id:null,locked_at:null,next_retry_at:null},
+        clip:{
           render_status: 'ready',
+          output_artifact_receipt: outputReceipt,
+          rendered_editor_version:expectedEditorProject?.version??null,
+          rendered_editor_digest:expectedEditorProject?.digest??null,
+          encoded_audio_review: encodedAudioReview,
           output_storage_path: finalStoragePath,
           output_object_key: finalStoragePath,
           reframe_mode: actualReframeMode,
           reframe_metadata: reframeMetadata || null,
           is_watermarked: watermarkRequired,
+          render_resolution_requested: resolution.requested,
+          render_resolution_effective: resolution.effective,
+          render_output_width: outputDims?.width ?? outputCanvas.width,
+          render_output_height: outputDims?.height ?? outputCanvas.height,
+          render_source_width: srcDims?.width ?? null,
+          render_source_height: srcDims?.height ?? null,
+          render_resolution_note: resolution.warning ?? null,
+          render_upscale_factor: resolution.upscaleFactor,
           render_error_code: null,
           render_error_message: null,
-          updated_at: new Date().toISOString(),
-        })
-        .eq('id', clipId);
+          updated_at: new Date(),
+        }
+      },{projectId:clip.project_id,attemptId,objectKey:finalStoragePath,validateSource:()=>assertSelectionSourceCurrent(userId,clip.project_id,(clip as any).selection_source_receipt,clip.source_storage_path)});
 
       // 4b. Poster frame for the Media Library while the rendered file is still local (best-effort).
       await ClipPosterService.generateFromRenderedFile(
@@ -1104,25 +1374,12 @@ export class ClipRenderService {
         outputPath,
       );
 
-      // 5. Update render job -> 'completed' (100%) - only if worker still owns it
-      if (jobId) {
-        await db.collection('render_jobs').updateOne(
-          { id: jobId, worker_id: workerId },
-          {
-            $set: {
-              status: 'completed',
-              progress: 100,
-              stage: 'completed',
-              completed_at: new Date(),
-              updated_at: new Date(),
-            },
-          }
-        );
-      }
+      // The completed job and ready clip were committed together above.
 
       logger.info(`[ClipRender] Successfully rendered and published clip ${clipId} to ${finalStoragePath}`);
     } catch (err: any) {
       const code = err.code || 'RENDER_FAILED';
+      if(code==='PROCESS_STOP_UNVERIFIED'){quarantineRenderSlot(clipId);logger.error('[ClipRender] Local capacity quarantined until owned process exit is proved',{clipId,jobId,processGroupId:err.owned_process_group});}
       const isTransient = JobReliabilityService.isTransientError(err) || ['RENDER_TIMEOUT', 'STORAGE_UNAVAILABLE', 'FFMPEG_FAILED', 'NETWORK_ERROR'].includes(code);
       const message = JobReliabilityService.sanitizeErrorMessage(err.message || 'Video rendering failed.');
 
@@ -1132,74 +1389,35 @@ export class ClipRenderService {
         message,
       });
 
-      // Update clip to failed
-      try {
-        await dataRepository
-          .from('clips')
-          .update({
-            render_status: 'failed',
-            render_error_code: code,
-            render_error_message: message.substring(0, 500),
-            updated_at: new Date().toISOString(),
-          })
-          .eq('id', clipId);
-      } catch {}
-
-      // Update render job status with retry logic (Step 5)
-      if (jobId) {
-        try {
-          const currentJob = await db.collection('render_jobs').findOne({ id: jobId });
-          const attempts = currentJob?.attempts || 1;
-          const maxAttempts = currentJob?.max_attempts || 3;
-
-          if (isTransient && attempts < maxAttempts) {
-            // Exponential backoff with jitter
-            const delayMs = JobReliabilityService.computeBackoffDelayMs(attempts, { baseDelayMs: 2000, maxDelayMs: 30000, jitter: true });
-            const nextRetryAt = new Date(Date.now() + delayMs);
-
-            await db.collection('render_jobs').updateOne(
-              { id: jobId },
-              {
-                $set: {
-                  status: 'queued',
-                  stage: 'queued',
-                  worker_id: null,
-                  locked_at: null,
-                  next_retry_at: nextRetryAt,
-                  error_code: code,
-                  error_message: message.substring(0, 500),
-                  updated_at: new Date(),
-                },
-              }
-            );
-            logger.warn(`[ClipRender] Transient failure for clip ${clipId}. Job ${jobId} scheduled for retry ${attempts + 1}/${maxAttempts} at ${nextRetryAt.toISOString()}`);
-          } else {
-            await db.collection('render_jobs').updateOne(
-              { id: jobId },
-              {
-                $set: {
-                  status: 'failed',
-                  stage: 'failed',
-                  worker_id: null,
-                  locked_at: null,
-                  next_retry_at: null,
-                  error_code: code,
-                  error_message: message.substring(0, 500),
-                  updated_at: new Date(),
-                },
-              }
-            );
-            logger.error(`[ClipRender] Permanent render job failure for clip ${clipId} (${attempts}/${maxAttempts})`);
+      // A lease-loss exception must never mark another worker's clip/job failed.
+      // The transaction also rechecks ownership after the diagnostic read below.
+      if(jobId&&code!=='FENCING_TOKEN_MISMATCH'){
+        try{
+          const currentJob=await db.collection('render_jobs').findOne({id:jobId,clip_id:clipId,user_id:userId,worker_id:workerId,status:'processing'});
+          if(currentJob){
+            const {attempts,maximum:maxAttempts}=renderRetryBudget(currentJob);
+            const retry=code!=='RENDER_INPUT_CHANGED'&&isTransient&&attempts<maxAttempts;
+            const nextRetryAt=retry?new Date(Date.now()+JobReliabilityService.computeBackoffDelayMs(attempts,{baseDelayMs:2000,maxDelayMs:30000,jitter:true})):null;
+            await commitFencedRenderOutcome(await getMongoClient(),db,{jobId,clipId,userId,workerId,renderVersion:Number(clip.render_version||1),editorVersion:Number(clip.editor_version||1),editorProject:expectedEditorProject},{
+              preserveSupersedingClip:true,
+              job:{status:retry?'queued':'failed',stage:retry?'queued':'failed',worker_id:null,locked_at:null,next_retry_at:nextRetryAt,error_code:code,error_message:message,updated_at:new Date()},
+              clip:{render_status:retry?'queued':'failed',render_error_code:code,render_error_message:message,updated_at:new Date()},
+            });
+            logger.warn('[ClipRender] Fenced render failure recorded',{clipId,jobId,retry,attempts,maxAttempts});
+          }else{
+            logger.warn('[ClipRender] Discarded stale worker failure',{clipId,jobId});
           }
-        } catch (dbErr) {
-          logger.error('Failed to update render job status on failure', { jobId, dbErr });
+        }catch(dbErr){
+          // No unguarded fallback. Leave lease recovery to the queue if the
+          // transaction is unavailable, rather than partially publishing state.
+          logger.error('Failed to commit fenced render failure',{jobId,dbErr});
         }
       }
     } finally {
       clearInterval(heartbeatTimer);
       // 6. Reliable cleanup of all temporary directories and files
       try {
-        if (fs.existsSync(tempDir)) {
+        if (!quarantinedRenderSlots.has(clipId)&&fs.existsSync(tempDir)) {
           fs.rmSync(tempDir, { recursive: true, force: true });
         }
       } catch (rmErr) {
@@ -1213,22 +1431,14 @@ export class ClipRenderService {
    * Helper to update job progress safely
    */
   private static async updateJobProgress(
-    jobId?: string,
-    progress?: number,
-    stage?: string
-  ): Promise<void> {
-    if (!jobId) return;
-    const clamped = Math.min(100, Math.max(0, progress || 0));
-    try {
-      await dataRepository
-        .from('render_jobs')
-        .update({
-          progress: clamped,
-          stage: stage || 'encoding',
-          updated_at: new Date().toISOString(),
-        })
-        .eq('id', jobId);
-    } catch {}
+    jobId?:string,progress?:number,stage?:string,expectedWorkerId?:string
+  ):Promise<void>{
+    if(!jobId||!expectedWorkerId)return;
+    const clamped=Math.min(100,Math.max(0,progress||0));
+    try{
+      const db=await getMongoDb();
+      await db.collection('render_jobs').updateOne({id:jobId,worker_id:expectedWorkerId,status:'processing'},{$set:{progress:clamped,stage:stage||'encoding',updated_at:new Date()}});
+    }catch{}
   }
 
   /**
@@ -1240,40 +1450,17 @@ export class ClipRenderService {
     stage: string,
     progress: number,
     clipStatus: string,
-    expectedWorkerId?: string
+    expectedWorkerId?: string,
+    expectedClipVersion?:{renderVersion:number;editorVersion:number}
   ): Promise<void> {
-    if (jobId) {
-      const db = await getMongoDb();
-      const filter: any = { id: jobId };
-      if (expectedWorkerId) {
-        filter.worker_id = expectedWorkerId;
-      }
-      const res = await db.collection('render_jobs').updateOne(
-        filter,
-        {
-          $set: {
-            stage,
-            progress,
-            status: 'processing',
-            ...(stage === 'cutting' ? { started_at: new Date() } : {}),
-            updated_at: new Date(),
-          },
-        }
-      );
-      if (expectedWorkerId && res.matchedCount === 0) {
-        throw new AppError('Render lease was expired or claimed by another worker.', 409, 'FENCING_TOKEN_MISMATCH');
-      }
-    }
-
-    try {
-      await dataRepository
-        .from('clips')
-        .update({
-          render_status: clipStatus,
-          updated_at: new Date().toISOString(),
-        })
-        .eq('id', clipId);
-    } catch {}
+    if(!jobId||!expectedWorkerId)throw new AppError('A render worker lease is required.',409,'FENCING_TOKEN_MISMATCH');
+    const db=await getMongoDb();
+    const current=await db.collection('render_jobs').findOne({id:jobId,clip_id:clipId,worker_id:expectedWorkerId,status:'processing'});
+    if(!current?.user_id)throw new AppError('Render lease was expired or claimed by another worker.',409,'FENCING_TOKEN_MISMATCH');
+    await commitFencedRenderOutcome(await getMongoClient(),db,{jobId,clipId,userId:current.user_id,workerId:expectedWorkerId,...expectedClipVersion},{
+      job:{stage,progress,status:'processing',updated_at:new Date()},
+      clip:{render_status:clipStatus,updated_at:new Date()},
+    });
   }
 
   /**
@@ -1281,17 +1468,24 @@ export class ClipRenderService {
    * framing). When the clip's crop mode is 'smart' but no ready reframe track
    * exists, run the CV analyzer on the ALREADY-downloaded source and persist
    * the track before the reframing decision. Failures fall back to the
-   * existing center-crop path — this must never break a render.
+   * existing center-crop path for ordinary analyzer failures. Cancellation,
+   * unverified process stop, admission policy and fencing errors must propagate.
    */
   private static async ensureReframeTrackAtRender(
     clip: ClipRecord,
     localSourcePath: string,
-    jobId?: string
+    jobId?: string,
+    expectedSourceSha256?: string,
+    sourceReceipt?:SourceObjectReceipt,
+    expectedWorkerId?:string,
+    expectedClipVersion?:{renderVersion:number;editorVersion:number},
+    signal?:AbortSignal
   ): Promise<void> {
+    if(signal?.aborted)throw signal.reason||Object.assign(Error('Render cancelled.'),{code:'WORK_CANCELLED'});
     if (!config.smartReframeEnabled || !config.reframeAutoGenerate) return;
     if (clip.crop_config?.mode !== 'smart') return;
 
-    const existing = await SmartReframeService.getReframeTrack(clip.id, clip.user_id);
+    const existing = await SmartReframeService.getReframeTrack(clip.id, clip.user_id, expectedSourceSha256);
     if (existing && existing.status === 'ready' && !existing.isStale &&
         Array.isArray(existing.smoothed_keyframes) && existing.smoothed_keyframes.length > 0) {
       return;
@@ -1302,10 +1496,15 @@ export class ClipRenderService {
     logger.info(`[ClipRender] No ready reframe track for smart clip ${clip.id}; auto-generating from local source`);
     try {
       if (jobId) {
-        await ClipRenderService.updateJobStage(jobId, clip.id, 'analyzing_speakers', 8, 'rendering');
+        await ClipRenderService.updateJobStage(jobId, clip.id, 'analyzing_speakers', 8, 'rendering',expectedWorkerId,expectedClipVersion);
       }
-      await SmartReframeService.analyzeClipFraming(clip.id, clip.user_id, { localSourcePath });
+      await SmartReframeService.analyzeClipFraming(clip.id, clip.user_id, { localSourcePath,sourceReceipt,signal });
     } catch (err: any) {
+      // Missing exit proof outranks a concurrent lease-loss cancellation: the
+      // caller must quarantine capacity, not downgrade this to fencing only.
+      if(err?.code==='PROCESS_STOP_UNVERIFIED')throw err;
+      if(signal?.aborted)throw signal.reason||err;
+      if(['GENRE_SELECTION_STALE','GENRE_CONTEXT_CHANGED','FENCING_TOKEN_MISMATCH','RENDER_INPUT_CHANGED','WORK_CANCELLED','PROCESS_STOP_UNVERIFIED','SUPERVISION_UNAVAILABLE','RESOURCE_POLICY_MISMATCH','RESOURCE_WORK_TOO_LARGE'].includes(err?.code))throw err;
       logger.warn(`[ClipRender] Auto reframe analysis failed for clip ${clip.id}: ${err?.message || err}. Falling back to center crop.`);
     }
   }
@@ -1361,14 +1560,11 @@ export class ClipRenderService {
   }
 
   public static buildHeadlineSpec(
-    clip: Pick<ClipRecord, 'title' | 'overlay_config'>
+    clip: Pick<ClipRecord, 'title' | 'overlay_config' | 'auto_hook_title_enabled' | 'auto_hook_title_text'>
   ): { text: string; fontSize: number; durationSec: number } | null {
-    const autoHeadline =
-      clip.overlay_config?.enabled === undefined && !clip.overlay_config?.text && !!clip.title;
-    if (!autoHeadline) return null;
-    const stripped = String(clip.title).replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim();
+    const stripped = automaticHeadlineText(clip);
     if (!stripped) return null;
-    const capped = stripped.length > 60 ? stripped.slice(0, 57).trimEnd() + '...' : stripped;
+    const capped = clip.auto_hook_title_enabled===true ? stripped : stripped.length > 60 ? stripped.slice(0, 57).trimEnd() + '...' : stripped;
     // Two-line wrap at a word boundary near the midpoint; single line when
     // short. Rendered via drawtext textfile so user text (apostrophes,
     // percent, backslashes, unicode) is preserved byte-for-byte.
@@ -1399,7 +1595,10 @@ export class ClipRenderService {
 
   public static async resolveReframeDecision(
     clip: ClipRecord,
-    durationSec: number
+    durationSec: number,
+    canvasScale = 1,
+    expectedSourceSha256?: string,
+    decodedSource?: {width:number;height:number}|null
   ): Promise<{
     cropFilter: string;
     mode: 'smart' | 'fallback_center' | 'manual';
@@ -1407,29 +1606,29 @@ export class ClipRenderService {
     layoutMode: ReframeLayoutMode | string;
     track: Awaited<ReturnType<typeof SmartReframeService.getReframeTrack>>;
   }> {
-    const centerCrop = () => buildCropFilter(clip.aspect_ratio as ClipAspectRatio, { focusX: 0.5, focusY: 0.5 });
+    const centerCrop = () => clip.crop_config?.layout_mode_source==='auto' ? buildBackdropFitChain(clip.aspect_ratio as ClipAspectRatio,1,{kind:'blur',bandAspect:4/3,bandPlaceY:automaticFitFocusY(clip.aspect_ratio||'9:16')},'autosafe',canvasScale) : buildCropFilter(clip.aspect_ratio as ClipAspectRatio, { focusX: 0.5, focusY: 0.5 }, canvasScale);
 
     if (clip.crop_config?.mode === 'manual') {
-      return { cropFilter: buildCropFilter(clip.aspect_ratio as ClipAspectRatio, clip.crop_config), mode: 'manual', layoutMode: 'manual', track: null };
+      return { cropFilter: buildCropFilter(clip.aspect_ratio as ClipAspectRatio, clip.crop_config, canvasScale), mode: 'manual', layoutMode: 'manual', track: null };
     }
 
     if (clip.crop_config?.mode === 'fit_blur') {
       const zoom = Math.min(4, Math.max(1, Number(clip.crop_config.scale ?? 1)));
-      return { cropFilter: buildBlurFitChain(clip.aspect_ratio as ClipAspectRatio, zoom, 'vcb'), mode: 'manual', layoutMode: 'manual', track: null };
+      return { cropFilter: buildBlurFitChain(clip.aspect_ratio as ClipAspectRatio, zoom, 'vcb', canvasScale, clip.crop_config.focusX, clip.crop_config.focusY), mode: 'manual', layoutMode: 'manual', track: null };
     }
 
     if (clip.crop_config?.mode === 'fit') {
       const zoom = Math.min(4, Math.max(1, Number(clip.crop_config.scale ?? 1)));
       const clampF = (v: number | undefined): number => Math.min(1, Math.max(0, typeof v === 'number' && Number.isFinite(v) ? v : 0.5));
-      return { cropFilter: buildFitFilter(clip.aspect_ratio as ClipAspectRatio, zoom, clampF(clip.crop_config.focusX), clampF(clip.crop_config.focusY)), mode: 'manual', layoutMode: 'manual', track: null };
+      return { cropFilter: buildFitFilter(clip.aspect_ratio as ClipAspectRatio, zoom, clampF(clip.crop_config.focusX), clampF(clip.crop_config.focusY), canvasScale), mode: 'manual', layoutMode: 'manual', track: null };
     }
 
     if (clip.crop_config?.mode !== 'smart') {
-      return { cropFilter: buildCropFilter(clip.aspect_ratio as ClipAspectRatio, clip.crop_config), mode: 'fallback_center', layoutMode: 'manual', track: null };
+      return { cropFilter: buildCropFilter(clip.aspect_ratio as ClipAspectRatio, clip.crop_config, canvasScale), mode: 'fallback_center', layoutMode: 'manual', track: null };
     }
 
     try {
-      const track = await SmartReframeService.getReframeTrack(clip.id, clip.user_id);
+      const track = await SmartReframeService.getReframeTrack(clip.id, clip.user_id, expectedSourceSha256);
       if (
         track &&
         track.status === 'ready' &&
@@ -1441,15 +1640,21 @@ export class ClipRenderService {
           return { cropFilter: centerCrop(), mode: 'fallback_center', metadata: { reason: 'stale_track', detected_face_count: track.detected_face_count || 0 }, layoutMode: 'track', track };
         }
 
+        const explicitAuto=SmartReframeService.explicitAutoLayoutPlan({...track,cutLocalRecoveryEligible:true},clip.crop_config,durationSec,clip.aspect_ratio);
+        if(nonPortraitAutoFullSourceFit(explicitAuto,clip.aspect_ratio))return {cropFilter:buildBackdropFitChain(clip.aspect_ratio,1,{kind:'blur'},'autoWhole',canvasScale),mode:'smart',layoutMode:'track',metadata:{reason:'automatic_full_source_fit',caption_windows:quickCaptionWindows(explicitAuto!,durationSec,track.source_width||1920,track.source_height||1080,clip.aspect_ratio,canvasDims(clip.aspect_ratio,canvasScale))},track};
+        const legacyFit=explicitAuto||(clip.crop_config?.layout_mode_source!=='user'?legacyFit43Plan(track,durationSec,SmartReframeService.computeGroupFrameGeometry({rawSamples:track.raw_samples,sourceWidth:track.source_width||1920,sourceHeight:track.source_height||1080}),SmartReframeService.isLowConfidenceTrack(track)):undefined);
+        if(legacyFit&&(clip.aspect_ratio||'9:16')==='9:16')return {cropFilter:SmartReframeService.buildShotCompositionFilter({plan:legacyFit,duration:durationSec,sourceWidth:track.source_width||1920,sourceHeight:track.source_height||1080,canvasScale}),mode:'smart',layoutMode:'track',metadata:{reason:explicitAuto?'automatic_layout_plan':'legacy_fit_43_review',caption_windows:quickCaptionWindows(legacyFit,durationSec,track.source_width||1920,track.source_height||1080,'9:16',canvasDims('9:16',canvasScale))},track};
+        const legacyFallback=clip.crop_config?.layout_mode_source!=='user'?legacyPolicyFallback(clip.crop_config?.layoutPolicy,track,durationSec):undefined;
+        if(legacyFallback)return {cropFilter:buildBackdropFitChain(clip.aspect_ratio as ClipAspectRatio,1,{kind:'blur',bandAspect:4/3},'legacyPolicy',canvasScale),mode:'smart',layoutMode:'blur',metadata:{reason:'layout_policy_review_fit'},track};
         if ((track.detected_face_count || 0) === 0 || !track.dominant_track_id) {
-          // A genre-stamped layout recommendation is not authoritative; with no
+          // Auto placeholders and genre recommendations are not authoritative; with no
           // detected subject the measured outcome is the modern blurred layout.
-          const cropLayout = (clip.crop_config as any)?.layout_mode_source !== 'genre_recommendation' ? clip.crop_config?.layout_mode : undefined;
+          const cropLayout = !['genre_recommendation','auto'].includes((clip.crop_config as any)?.layout_mode_source) ? clip.crop_config?.layout_mode : undefined;
           const targetLayout = cropLayout || 'blur';
           if (targetLayout === 'blur' && (clip.aspect_ratio === '9:16' || !clip.aspect_ratio)) {
             logger.info(`[ClipRender] No subject detected in smart reframe track for clip ${clip.id}. Using modern blurred background layout.`);
             return {
-              cropFilter: SmartReframeService.buildBlurBackgroundFilter({ canvasWidth: 1080, canvasHeight: 1920 }),
+              cropFilter: SmartReframeService.buildBlurBackgroundFilter({ canvasWidth: canvasDims('9:16', canvasScale).width, canvasHeight: canvasDims('9:16', canvasScale).height }),
               mode: 'smart',
               metadata: { layout_mode: 'blur', reason: 'broll_or_no_face', detected_face_count: 0 },
               layoutMode: 'blur',
@@ -1460,11 +1665,79 @@ export class ClipRenderService {
           return { cropFilter: centerCrop(), mode: 'fallback_center', metadata: { reason: 'no_subject_detected', detected_face_count: 0 }, layoutMode: targetLayout, track };
         }
 
-        // Provenance-aware precedence: user/legacy crop layout wins; otherwise
+        // Provenance-aware precedence: user/legacy crop layout wins; Auto
+        // placeholders and genre hints yield to current measured layout. Otherwise
         // the measured track layout (which already applies the genre hint
         // rules) beats a genre-stamped crop_config value.
-        const cropLayout = (clip.crop_config as any)?.layout_mode_source !== 'genre_recommendation' ? clip.crop_config?.layout_mode : undefined;
+        const cropLayout = !['genre_recommendation','auto'].includes((clip.crop_config as any)?.layout_mode_source) ? clip.crop_config?.layout_mode : undefined;
         const targetLayout = cropLayout || track.layout_mode || clip.crop_config?.layout_mode || 'track';
+        const splitGeometry =
+          targetLayout === 'split'
+            ? SmartReframeService.computeSplitSpeakerGeometry({
+                rawSamples: track.raw_samples,
+                sourceWidth: track.source_width || 1920,
+                sourceHeight: track.source_height || 1080,
+                speaker1X: clip.crop_config?.split?.speaker1X,
+                speaker2X: clip.crop_config?.split?.speaker2X,
+              })
+            : null;
+        if (clip.crop_config?.layout_mode_source!=='user' && targetLayout === 'track' && (clip.aspect_ratio === '9:16' || !clip.aspect_ratio) && track.metadata?.shot_composition_candidate === true) {
+          const sourceStart=clip.start_seconds+(clip.trim_start_offset||0);
+          const resolution=resolveMeasuredItemPlan({id:clip.id,source_asset_id:clip.id,source_path:clip.source_storage_path,source_start:sourceStart,source_end:clip.end_seconds-(clip.trim_end_offset||0),crop_config:clip.crop_config},
+            {track,sourceSha256:expectedSourceSha256,sourceStoragePath:clip.source_storage_path,sourceAssetId:clip.id,clipStartSec:sourceStart,aspectRatio:clip.aspect_ratio||'9:16',decodedSource,cropConfig:clip.crop_config},
+            options=>SmartReframeService.computeShotComposition(options));
+          if(resolution.status!=='ready')throw new AppError(`Automatic framing needs source review: ${resolution.reason}`,409,'AUTOMATIC_PLAN_REVIEW_REQUIRED');
+          const plan=resolution.shots as ReturnType<typeof SmartReframeService.computeShotComposition>;
+          if (plan.length) return {cropFilter:SmartReframeService.buildShotCompositionFilter({plan,duration:durationSec,
+            sourceWidth:track.source_width||1920,sourceHeight:track.source_height||1080,canvasScale}),mode:'smart',
+            metadata:{layout_mode:'track',shot_composition_candidate:true,automatic_plan_identity:resolution.identity},layoutMode:'track',track};
+        }
+        // Multi-person single-view: keep the whole group visible (blur-fill
+        // fit) instead of tight tracking that crops people at the edges.
+        const groupFrame =
+          targetLayout === 'track'
+            ? SmartReframeService.computeGroupFrameGeometry({
+                rawSamples: track.raw_samples,
+                sourceWidth: track.source_width || 1920,
+                sourceHeight: track.source_height || 1080,
+              })
+            : null;
+        // Tracking-quality floor: when the dominant subject is only weakly
+        // established (low presence/area/confidence mix), a tight track is
+        // confidently wrong more often than right (e.g. it locks onto a lamp
+        // or a background artifact). With no credible group frame either,
+        // degrade to the modern blurred layout instead of a bad tight track.
+        const dominantScore = Number(track.metadata?.dominant_score);
+        if (
+          targetLayout === 'track' &&
+          !groupFrame &&
+          SmartReframeService.isLowConfidenceTrack(track)
+        ) {
+          logger.warn(
+            `[ClipRender] Dominant track score ${dominantScore.toFixed(3)} below tracking floor 0.30 for clip ${clip.id}. Degrading to blurred layout.`
+          );
+          if (clip.aspect_ratio === '9:16' || !clip.aspect_ratio) {
+            return {
+              cropFilter: SmartReframeService.buildBlurBackgroundFilter({ canvasWidth: canvasDims('9:16', canvasScale).width, canvasHeight: canvasDims('9:16', canvasScale).height }),
+              mode: 'smart',
+              metadata: {
+                layout_mode: 'blur',
+                reason: 'low_tracking_confidence',
+                dominant_score: dominantScore,
+                detected_face_count: track.detected_face_count || 0,
+              },
+              layoutMode: 'blur',
+              track,
+            };
+          }
+          return {
+            cropFilter: centerCrop(),
+            mode: 'fallback_center',
+            metadata: { reason: 'low_tracking_confidence', dominant_score: dominantScore, detected_face_count: track.detected_face_count || 0 },
+            layoutMode: 'track',
+            track,
+          };
+        }
         const cropFilter = SmartReframeService.buildLayoutCropFilter({
           layoutMode: targetLayout as any,
           aspectRatio: clip.aspect_ratio as ClipAspectRatio,
@@ -1474,12 +1747,17 @@ export class ClipRenderService {
           duration: durationSec,
           speaker1X: clip.crop_config?.split?.speaker1X,
           speaker2X: clip.crop_config?.split?.speaker2X,
+          splitGeometry,
+          splitFit: (clip.crop_config?.split as any)?.fit,
+          splitDividerX: (clip.crop_config?.split as any)?.dividerX,
+          groupFrame,
           screencastMode: clip.crop_config?.screencast?.mode,
           screencastInsetPosition: clip.crop_config?.screencast?.insetPosition,
           screencastInsetDiameter: clip.crop_config?.screencast?.insetDiameter,
           screencastScreenRatio: clip.crop_config?.screencast?.screenRatio,
           screencastBackground: clip.crop_config?.screencast?.background,
           screencastFacecamBox: SmartReframeService.resolveFacecamBox(clip.crop_config?.screencast, track.metadata),
+          canvasScale,
         });
         logger.info(`[ClipRender] Applied dynamic smart reframe filter (${targetLayout}) with ${track.smoothed_keyframes.length} keyframes for clip ${clip.id}`);
         return {
@@ -1500,6 +1778,7 @@ export class ClipRenderService {
       logger.warn(`[ClipRender] No ready smart reframe track found for clip ${clip.id}. Falling back to center crop.`);
       return { cropFilter: centerCrop(), mode: 'fallback_center', metadata: { reason: 'no_ready_track' }, layoutMode: clip.crop_config?.layout_mode || 'track', track };
     } catch (reframeErr: any) {
+      if(reframeErr?.code==='AUTOMATIC_PLAN_REVIEW_REQUIRED')throw reframeErr;
       logger.warn(`[ClipRender] Smart reframe resolution error for clip ${clip.id}: ${reframeErr.message}. Falling back to center crop.`);
       return { cropFilter: centerCrop(), mode: 'fallback_center', metadata: { reason: 'error', error: reframeErr.message }, layoutMode: clip.crop_config?.layout_mode || 'track', track: null };
     }
@@ -1511,53 +1790,60 @@ export class ClipRenderService {
    * requested render duration before the job may be marked ready.
    * Failures are permanent (non-transient) — a retry re-renders, it does not
    * re-validate the same broken file.
-   * A missing/unavailable ffprobe degrades to a warning, matching the policy of
-   * probeAvStartTimes, rather than failing renders on ops environments without ffprobe.
+   * Probe failure is fail-closed: no upload or ready status without verification.
+   * Source-dimension probing remains best-effort, output verification does not.
    */
   public static async validateRenderedOutput(
     filePath: string,
     expectedDurationSec: number,
-    options: { expectAudio: boolean }
-  ): Promise<void> {
+    options: { expectAudio: boolean; expectDimensions?: { width: number; height: number } }
+  ): Promise<{ width: number; height: number } | null> {
+    return validateOutputFile(filePath, expectedDurationSec, options);
+  }
+
+  /** Compatibility boundary for the pinned fluent-ffmpeg argv builder. The
+   * actual fixed H.264/AAC MP4 options require no experimental codec additions.
+   * Tests compare this argv to fluent's prepared argv before actual encoding. */
+  public static async executeFluentEncoder(command:unknown,binary:string,timeoutMs:number,signal?:AbortSignal,onStderr?:(chunk:string)=>void){
+    const args=(command as any)?._getArguments?.();
+    if(!Array.isArray(args)||!args.every((arg:unknown)=>typeof arg==='string'||(typeof arg==='number'&&Number.isFinite(arg))))throw Object.assign(Error('FFmpeg argv construction is unavailable.'),{code:'FFMPEG_FAILED'});
+    // Native spawn stringifies numeric duration/seek arguments from fluent.
+    return this.executeEncoderProcess(binary,args.map(String),timeoutMs,signal,onStderr);
+  }
+
+  /** Executes encoder argv with lifecycle cancellation on Linux.
+   * Offline qualification-only slice staging remains a separate scope. */
+  public static async executeEncoderProcess(binary:string,args:string[],timeoutMs:number,signal?:AbortSignal,onStderr?:(chunk:string)=>void){
+    try{
+      return process.platform==='linux'
+        ? await supervisedExecFile(binary,args,{timeoutMs,maxBuffer:1024*1024,signal,onStderr})
+        : await execFileAsync(binary,args,{timeout:timeoutMs,killSignal:'SIGKILL',signal});
+    }catch(error:any){
+      if(error?.code==='PROCESS_STOP_UNVERIFIED')throw error;
+      if(signal?.aborted)throw signal.reason||Object.assign(Error('Render cancelled.'),{code:'WORK_CANCELLED'});
+      if(error?.code==='PROCESS_TIMEOUT'||(process.platform!=='linux'&&error.killed&&error.signal==='SIGKILL'))throw Object.assign(Error('FFmpeg rendering timed out.'),{code:'RENDER_TIMEOUT',cause:error});
+      throw Object.assign(Error(`FFmpeg processing failed: ${error.message}`),{code:'FFMPEG_FAILED',stderr:error.stderr,cause:error});
+    }
+  }
+
+  /** Native frame size of the first video stream, or null when ffprobe is unavailable. */
+  public static async probeSourceDimensions(filePath: string): Promise<{ width: number; height: number; hasAudio: boolean } | null> {
     try {
       const { stdout } = await execFileAsync(
         'ffprobe',
-        [
-          '-v', 'error',
-          '-show_entries', 'stream=codec_type',
-          '-show_entries', 'format=duration',
-          '-of', 'json',
-          filePath,
-        ],
-        { timeout: 15000, maxBuffer: 4 * 1024 * 1024 }
+        ['-v', 'error', '-show_streams', '-of', 'json', filePath],
+        { timeout: 15000, maxBuffer: 1024 * 1024 }
       );
-
-      const probe = JSON.parse(stdout) as {
-        streams?: Array<{ codec_type?: string }>;
-        format?: { duration?: string };
-      };
-      const streams = Array.isArray(probe.streams) ? probe.streams : [];
-      const hasVideo = streams.some((s) => s?.codec_type === 'video');
-      const hasAudio = streams.some((s) => s?.codec_type === 'audio');
-      const duration = Number.parseFloat(probe.format?.duration || '0');
-
-      const problems: string[] = [];
-      if (!hasVideo) problems.push('no video stream');
-      if (options.expectAudio && !hasAudio) problems.push('missing audio stream');
-      if (!Number.isFinite(duration) || duration <= 0) {
-        problems.push('unreadable duration');
-      } else if (Math.abs(duration - expectedDurationSec) > 0.5) {
-        problems.push(`duration ${duration.toFixed(2)}s differs from expected ${expectedDurationSec.toFixed(2)}s by more than 0.5s`);
-      }
-
-      if (problems.length > 0) {
-        const err = new Error(`Rendered output failed validation: ${problems.join('; ')}.`);
-        (err as any).code = 'OUTPUT_VALIDATION_FAILED';
-        throw err;
-      }
-    } catch (err: any) {
-      if (err?.code === 'OUTPUT_VALIDATION_FAILED') throw err;
-      logger.warn(`[ClipRender] Output validation probe unavailable, accepting render without stream checks: ${err.message}`);
+      const streams = ((JSON.parse(stdout) as any).streams || []);
+      const st = streams.find((s:any)=>s.codec_type === 'video') || {};
+      let w = Number(st.width);
+      let h = Number(st.height);
+      if (!(w > 0 && h > 0)) return null;
+      const rot = Math.abs(Number(st.tags?.rotate ?? st.side_data_list?.[0]?.rotation ?? 0)) % 180;
+      if (rot === 90) [w, h] = [h, w];
+      return { width: w, height: h, hasAudio: streams.some((s:any)=>s.codec_type === 'audio') };
+    } catch {
+      return null;
     }
   }
 
@@ -1565,44 +1851,27 @@ export class ClipRenderService {
    * Background processor: claims due queued render jobs and recovers stale leases
    */
   public static async processDueRenderJobs(): Promise<number> {
-    if (!isMongoConfigured) return 0;
+    if (!runsBackgroundWorkers() || workLifecycle.isDraining() || !isMongoConfigured) return 0;
     const db = await getMongoDb();
     const now = new Date();
-    const staleCutoff = new Date(now.getTime() - 15 * 60 * 1000); // 15 min stale lease
 
-    // 1. Recover stale locks
-    await db.collection('render_jobs').updateMany(
-      {
-        status: 'processing',
-        locked_at: { $lt: staleCutoff },
-      },
-      {
-        $set: {
-          status: 'queued',
-          stage: 'queued',
-          worker_id: null,
-          locked_at: null,
-          updated_at: now,
-        },
-      }
-    );
+    // Exact heartbeat/token recovery with per-job retry budgets.
+    await recoverRenderQueue(await getMongoClient(),db,now);
 
-    // 2. Claim next due job
-    const dueJob = await db.collection('render_jobs').findOne(
-      {
-        status: 'queued',
-        attempts: { $lt: 3 },
-        $or: [{ next_retry_at: null }, { next_retry_at: { $lte: now } }],
-      },
-      { sort: { created_at: 1 } }
-    );
+    // 2. Admission: no free slot means leave the job queued. Checked before the
+    // query so the sweep never claims past the per-process cap shared with inline launches.
+    if (renderOccupancy() >= maxConcurrentRenders()) return 0;
+
+    // 3. Pick the next due job, skipping clips that already hold a slot.
+    const busyClipIds = occupiedRenderClipIds();
+    const dueJob = await nextOwnerFairRenderJob(db,now,{busyClipIds});
 
     if (!dueJob) return 0;
 
     // Invariant check: job must have a valid string owner identity
-    if (!dueJob.user_id || typeof dueJob.user_id !== 'string') {
+    if (!dueJob.user_id || typeof dueJob.user_id !== 'string' || !dueJob.user_id.trim()) {
       logger.error(`[ClipRender] Invariant violation: render job ${dueJob.id} is missing a valid user_id`);
-      await db.collection('render_jobs').updateOne(
+      const invalidated=await db.collection('render_jobs').updateOne(
         {
           id: dueJob.id,
           status: 'queued',
@@ -1619,9 +1888,15 @@ export class ClipRenderService {
           },
         }
       );
+      if(invalidated.matchedCount===1)notifyRenderCapacityAvailable();
       return 1;
     }
 
+    // Reserve synchronously (no await since the check above) so a concurrent inline
+    // launch cannot also pass the cap; released in the finally below.
+    if (!tryReserveRenderSlot(dueJob.clip_id)) return 0;
+
+    let queueAdvanced=false;
     try {
       // Part 1: Propagate authenticated owner context using trusted persisted owner ID
       await ownerContext.run(dueJob.user_id, async () => {
@@ -1639,83 +1914,60 @@ export class ClipRenderService {
       });
 
       // Part 2: Permanent pre-lease failure handling
-      if (code === 'CLIP_NOT_FOUND') {
-        const safeMessage = JobReliabilityService.sanitizeErrorMessage(rawMessage);
-        // Atomic conditional update: matches job ID, owner ID, expected queued status and ensures
-        // we never overwrite a job already claimed (worker_id != null or status != queued) by another worker.
-        await db.collection('render_jobs').updateOne(
-          {
-            id: dueJob.id,
-            user_id: dueJob.user_id,
-            status: 'queued',
-            worker_id: null,
-            locked_at: null,
-          },
-          {
-            $set: {
-              status: 'failed',
-              stage: 'failed',
-              error_code: 'CLIP_NOT_FOUND',
-              error_message: safeMessage,
-              updated_at: new Date(),
-            },
-          }
+      if (code === 'CLIP_NOT_FOUND' || code === 'RENDER_INPUT_CHANGED') {
+        queueAdvanced=await failQueuedRenderJob(await getMongoClient(), db, dueJob as any, {
+          code, message: JobReliabilityService.sanitizeErrorMessage(rawMessage),
+        }, new Date());
+      } else if (code === 'RENDER_ALREADY_ACTIVE') {
+        // A live remote/older render can leave a newer queued job at the fair
+        // head. Defer that exact unclaimed snapshot without spending attempts,
+        // so unrelated owners can use otherwise idle capacity.
+        const deferred=await db.collection('render_jobs').updateOne(
+          queuedRenderSnapshotFilter(dueJob as any),
+          {$set:{next_retry_at:new Date(Date.now()+2000),updated_at:new Date()}}
         );
+        queueAdvanced=deferred.matchedCount===1;
+      } else if (code === 'RENDER_ADMISSION_UNAVAILABLE') {
+        // A fairness query/transaction outage is not an acquired execution or
+        // evidence of bad media. Preserve queued work for bounded next pickup.
+        logger.warn('[ClipRender] Queue admission unavailable; job remains queued',{jobId:dueJob.id});
       } else if (code === 'AUTH_REQUIRED') {
         // Invariant violation: do not mark permanently failed; log for investigation
         logger.error(`[ClipRender] Invariant violation: Authenticated owner context was not established for job ${dueJob.id} (user ${dueJob.user_id}): ${rawMessage}`);
       } else if (code !== 'RENDER_ALREADY_ACTIVE') {
-        // Transient database/network errors: preserve existing retry and recovery behaviour
-        const isTransient = JobReliabilityService.isTransientError(err) ||
-          ['DATABASE_UNAVAILABLE', 'NETWORK_ERROR', 'RENDER_TIMEOUT'].includes(code);
-
-        if (isTransient) {
-          const attempts = dueJob.attempts || 0;
-          const maxAttempts = dueJob.max_attempts || 3;
-          if (attempts < maxAttempts) {
+        // Any other pre-lease error needs a bounded decision, not an immediate
+        // oldest-first hot loop that starves the queue. This includes incomplete
+        // editor saves and unclassified database errors. Exact queued/empty-lease
+        // guards below prevent touching an acquired or replaced execution.
+        {
+          const {attempts,maximum:maxAttempts}=renderRetryBudget({attempts:dueJob.prelease_failures,max_attempts:3});
+          if (attempts + 1 < maxAttempts) {
             const delayMs = JobReliabilityService.computeBackoffDelayMs(attempts + 1, { baseDelayMs: 2000, maxDelayMs: 30000, jitter: true });
             const nextRetryAt = new Date(Date.now() + delayMs);
-            await db.collection('render_jobs').updateOne(
-              {
-                id: dueJob.id,
-                user_id: dueJob.user_id,
-                status: 'queued',
-                worker_id: null,
-                locked_at: null,
-              },
+            const scheduled = await db.collection('render_jobs').updateOne(
+              queuedRenderSnapshotFilter(dueJob as any),
               {
                 $set: {
                   next_retry_at: nextRetryAt,
+                  prelease_failures: attempts + 1,
                   updated_at: new Date(),
                 },
-                $inc: { attempts: 1 },
               }
             );
-            logger.warn(`[ClipRender] Transient pre-lease failure for job ${dueJob.id}. Scheduled retry at ${nextRetryAt.toISOString()}`);
+            queueAdvanced=scheduled.matchedCount===1;
+            if (scheduled.matchedCount === 1) logger.warn(`[ClipRender] Pre-lease failure for job ${dueJob.id}. Scheduled retry at ${nextRetryAt.toISOString()}`);
           } else {
-            await db.collection('render_jobs').updateOne(
-              {
-                id: dueJob.id,
-                user_id: dueJob.user_id,
-                status: 'queued',
-                worker_id: null,
-                locked_at: null,
-              },
-              {
-                $set: {
-                  status: 'failed',
-                  stage: 'failed',
-                  error_code: code || 'MAX_ATTEMPTS_EXCEEDED',
-                  error_message: JobReliabilityService.sanitizeErrorMessage(rawMessage),
-                  updated_at: new Date(),
-                },
-              }
-            );
+            queueAdvanced=await failQueuedRenderJob(await getMongoClient(), db, dueJob as any, {
+              code: code || 'MAX_ATTEMPTS_EXCEEDED',
+              message: JobReliabilityService.sanitizeErrorMessage(rawMessage),
+            }, new Date());
           }
         }
       }
 
       return 1;
+    } finally {
+      releaseRenderSlot(dueJob.clip_id,queueAdvanced);
     }
   }
 
@@ -1723,7 +1975,9 @@ export class ClipRenderService {
    * Fetches all clips belonging to a project and user, attaching the latest render job.
    */
   public static async getProjectClips(projectId: string, userId: string): Promise<ClipRecord[]> {
-    if (!isMongoConfigured) return [];
+    if (!isMongoConfigured) {
+      throw Object.assign(new Error('Database service is not configured.'), { code: 'SERVICE_UNAVAILABLE' });
+    }
 
     const { data: clips, error } = await dataRepository
       .from('clips')
@@ -1732,21 +1986,20 @@ export class ClipRenderService {
       .eq('user_id', userId)
       .order('created_at', { ascending: false });
 
-    if (error || !clips) {
-      logger.error('Error fetching project clips', { error: error?.message, projectId, userId });
-      return [];
-    }
+    if (error) throw Object.assign(new Error(error.message), { code: error.code || 'DATABASE_UNAVAILABLE' });
+    if (!Array.isArray(clips)) throw new Error('Saved clips response is invalid.');
 
     // Attach latest render job for each clip
     const enrichedClips: ClipRecord[] = await Promise.all(
       clips.map(async (clip: any) => {
-        const { data: job } = await dataRepository
+        const { data: job, error: jobError } = await dataRepository
           .from('render_jobs')
           .select('*')
           .eq('clip_id', clip.id)
           .order('created_at', { ascending: false })
           .limit(1)
           .maybeSingle();
+        if (jobError) throw Object.assign(new Error(jobError.message), { code: jobError.code || 'DATABASE_UNAVAILABLE' });
 
         return {
           ...clip,
@@ -1775,19 +2028,21 @@ export class ClipRenderService {
       .eq('user_id', userId)
       .maybeSingle();
 
-    if (error || !clip) {
+    if (error) throw Object.assign(new Error(error.message), { code: error.code || 'DATABASE_UNAVAILABLE' });
+    if (!clip) {
       const err = new Error('Clip not found or access denied.');
       (err as any).code = 'CLIP_NOT_FOUND';
       throw err;
     }
 
-    const { data: job } = await dataRepository
+    const { data: job, error: jobError } = await dataRepository
       .from('render_jobs')
       .select('*')
       .eq('clip_id', clipId)
       .order('created_at', { ascending: false })
       .limit(1)
       .maybeSingle();
+    if (jobError) throw Object.assign(new Error(jobError.message), { code: jobError.code || 'DATABASE_UNAVAILABLE' });
 
     return {
       ...clip,
@@ -1798,8 +2053,15 @@ export class ClipRenderService {
   /**
    * Generates a short-lived signed URL for previewing the rendered MP4.
    */
-  public static async getSignedPreviewUrl(clipId: string, userId: string): Promise<SignedUrlResult> {
+  public static async getSignedPreviewUrl(clipId: string, userId: string, expected?: {renderVersion: number; editorVersion: number; jobId: string}, selectedStoragePath?:string): Promise<SignedUrlResult> {
     const clip = await ClipRenderService.getClip(clipId, userId);
+    await assertSelectionSourceCurrent(userId,clip.project_id,(clip as any).selection_source_receipt,clip.source_storage_path);
+
+    if (expected && (clip.render_version !== expected.renderVersion || clip.editor_version !== expected.editorVersion ||
+        clip.latest_job?.id !== expected.jobId || clip.latest_job?.clip_id !== clipId || clip.latest_job?.status !== 'completed' ||
+        clip.latest_job.render_version !== expected.renderVersion || clip.latest_job.editor_version !== expected.editorVersion)) {
+      throw new AppError('Clip inputs changed after this render request. Reopen the clip before exporting.', 409, 'RENDER_INPUT_CHANGED');
+    }
 
     if (clip.render_status !== 'ready' || !clip.output_storage_path) {
       const err = new Error('Clip is not ready for preview.');
@@ -1807,10 +2069,13 @@ export class ClipRenderService {
       throw err;
     }
 
+    await enforceSavedRenderFreshness(clip, userId);
+
     const entitlements = await EntitlementService.resolveUserEntitlements(userId);
     WatermarkService.assertExportAccess(entitlements, clip);
 
     const expiresIn = 300;
+    if(selectedStoragePath!==undefined&&clip.output_storage_path!==selectedStoragePath)throw new AppError('Selected output changed.',409,'RENDER_INPUT_CHANGED');
     const signedUrl = await signObjectGet('clips', clip.output_storage_path);
 
     return {
@@ -1824,12 +2089,15 @@ export class ClipRenderService {
    */
   public static async getSignedDownloadUrl(clipId: string, userId: string): Promise<SignedUrlResult> {
     const clip = await ClipRenderService.getClip(clipId, userId);
+    await assertSelectionSourceCurrent(userId,clip.project_id,(clip as any).selection_source_receipt,clip.source_storage_path);
 
     if (clip.render_status !== 'ready' || !clip.output_storage_path) {
       const err = new Error('Clip is not ready for download.');
       (err as any).code = 'CLIP_NOT_READY';
       throw err;
     }
+
+    await enforceSavedRenderFreshness(clip, userId);
 
     const entitlements = await EntitlementService.resolveUserEntitlements(userId);
     WatermarkService.assertExportAccess(entitlements, clip);
@@ -1870,6 +2138,17 @@ export class ClipRenderService {
    */
   public static async deleteClip(clipId: string, userId: string): Promise<void> {
     const clip = await ClipRenderService.getClip(clipId, userId);
+
+    // Admit deletion BEFORE the storage prefix listing: the marker fences
+    // poster/render publication that could land after the listing. A failed
+    // cleanup below leaves marker + records in place, so the clip stays
+    // retryable and is never reported deleted early.
+    const admitted = await admitClipDeletion(userId, clipId);
+    if (!admitted) {
+      const err = new Error('Clip not found or access denied.');
+      (err as any).code = 'CLIP_NOT_FOUND';
+      throw err;
+    }
 
     await deletePrefix('clips', clipObjectPrefix(clip.user_id, clip.project_id, clip.id));
 
@@ -1966,6 +2245,11 @@ export class ClipRenderService {
       // here would wipe the stored layout on every unrelated editor save.
       const validLayouts = ['track', 'split', 'screencast', 'blur'] as const;
       const incomingLayout = (update.cropConfig as any).layout_mode;
+      const incomingLayoutSource = (update.cropConfig as any).layout_mode_source;
+      const recordedLayoutSource = ['auto', 'genre_recommendation', 'user', 'legacy_unknown'].includes(incomingLayoutSource)
+        ? incomingLayoutSource
+        : undefined;
+      const hasIncomingLayout = Boolean(incomingLayout && (validLayouts as readonly string[]).includes(incomingLayout));
       const clampSpeakerX = (v: unknown): number | undefined => {
         const n = Number(v);
         return Number.isFinite(n) ? Math.min(0.9, Math.max(0.1, n)) : undefined;
@@ -1975,22 +2259,27 @@ export class ClipRenderService {
       safeCrop = {
         ...safeCrop,
         mode,
+        ...explicitCropScaleUpdate(update.cropConfig),
         focusX: Math.min(1.0, Math.max(0.0, Number(update.cropConfig.focusX ?? 0.5))),
         focusY: Math.min(1.0, Math.max(0.0, Number(update.cropConfig.focusY ?? 0.5))),
         smart: update.cropConfig.smart ? {
           trackId: update.cropConfig.smart.trackId ? String(update.cropConfig.smart.trackId) : undefined,
           strength: Math.min(1.0, Math.max(0.0, Number(update.cropConfig.smart.strength ?? 1.0))),
         } : undefined,
-        // An explicit layout in the update is a user panel pick; stamp provenance.
-        ...(incomingLayout && (validLayouts as readonly string[]).includes(incomingLayout)
-          ? { layout_mode: incomingLayout, layout_mode_source: 'user' as const }
-          : {}),
+        // Studio saves serialize automatic defaults too. Honor their recorded
+        // ownership; retain the legacy layout-only API's manual-pick default.
+        ...(hasIncomingLayout
+          ? { layout_mode: incomingLayout, layout_mode_source: recordedLayoutSource ?? 'user' as const }
+          : recordedLayoutSource === 'auto' ? { layout_mode_source: 'auto' as const } : {}),
         ...(incomingSplit
           ? {
               split: {
                 speaker1X: clampSpeakerX(incomingSplit.speaker1X),
                 speaker2X: clampSpeakerX(incomingSplit.speaker2X),
                 ...(incomingSplit.dividerColor ? { dividerColor: String(incomingSplit.dividerColor).slice(0, 9) } : {}),
+                ...(incomingSplit.fit === 'cover' || incomingSplit.fit === 'contain' ? { fit: incomingSplit.fit } : {}),
+                ...(typeof incomingSplit.dividerX === 'number' && Number.isFinite(incomingSplit.dividerX)
+                  ? { dividerX: Math.min(0.95, Math.max(0.05, incomingSplit.dividerX)) } : {}),
               },
             }
           : {}),
@@ -2006,6 +2295,13 @@ export class ClipRenderService {
             }
           : {}),
       };
+      // The explicit Auto action removes the item's manual layout geometry.
+      // Mirror that release instead of retaining the clip's previous manual pick.
+      if (recordedLayoutSource === 'auto' && !hasIncomingLayout) {
+        delete safeCrop.layout_mode;
+        delete safeCrop.split;
+        delete safeCrop.screencast;
+      }
     }
 
 
@@ -2036,7 +2332,7 @@ export class ClipRenderService {
         sanitized.fontFamily = CaptionService.validateFontFamily(String(incoming.fontFamily));
       }
       if (incoming.fontSize !== undefined) {
-        sanitized.fontSize = Math.min(110, Math.max(32, Math.round(Number(incoming.fontSize) || 64)));
+        sanitized.fontSize = clampCaptionFontSize(Number(incoming.fontSize), incoming.fontFamily !== undefined ? incoming.fontFamily : safeCaptionConfig.fontFamily);
       }
       if (incoming.fontWeight !== undefined) {
         const fw = Math.round(Number(incoming.fontWeight) || 700);
@@ -2128,7 +2424,7 @@ export class ClipRenderService {
         } else {
           logger.warn(`[ClipEditor] Ignoring unknown caption presetId for clip ${clipId}. Supported: ${CAPTION_PRESET_IDS.join(', ')}`);
         }
-        sanitized.presetOverrides = sanitizePresetOverrides(incoming.presetOverrides);
+        sanitized.presetOverrides = sanitizePresetOverrides(incoming.presetOverrides, sanitized.presetId ? resolveCaptionPreset(sanitized.presetId as any).fontFamily : undefined);
       }
 
       if (Array.isArray(incoming.caption_overrides)) {
@@ -2176,6 +2472,7 @@ export class ClipRenderService {
     }
 
     // Audio
+    if(update.volume!==undefined&&!Number.isFinite(Number(update.volume)))throw new AppError('Volume must be a finite number.',400,'INVALID_VOLUME');
     const safeVolume = update.volume !== undefined
       ? Math.min(2.0, Math.max(0.0, Number(update.volume)))
       : (clip.volume ?? 1.0);
@@ -2197,21 +2494,10 @@ export class ClipRenderService {
       muted: safeMuted,
       background_music: safeBackgroundMusic,
       editor_version: nextEditorVersion,
-      updated_at: new Date().toISOString(),
+      updated_at: new Date(),
     };
 
-    const { data: updated, error: updateErr } = await dataRepository
-      .from('clips')
-      .update(payload)
-      .eq('id', clipId)
-      .eq('user_id', userId)
-      .select()
-      .single();
-
-    if (updateErr) {
-      logger.error('Failed to update clip editor config in DB', { clipId, error: updateErr.message });
-      throw new Error(`Failed to save editor changes: ${updateErr.message}`);
-    }
+    const updated=await syncClipEditorRevision(await getMongoClient(),await getMongoDb(),{clipId,userId,expectedClipVersion:Number(clip.editor_version||1),project:update.editorProjectRevision,payload});
 
     // Beyond-candidate extend backstop: when the tail grows, record the
     // pre-extend caption coverage on an editor project that predates the
@@ -2253,7 +2539,7 @@ export class ClipRenderService {
             await dataRepository
               .from('editor_projects')
               .update({ tracks, updated_at: new Date() })
-              .eq('id', ep.id);
+              .eq('id', ep.id).eq('version',ep.version);
           }
         }
       } catch (markerErr: any) {
@@ -2261,7 +2547,7 @@ export class ClipRenderService {
       }
     }
 
-    return updated as ClipRecord;
+    return updated as unknown as ClipRecord;
   }
 
   /**
@@ -2314,8 +2600,9 @@ export class ClipRenderService {
     renderedPreviewUrl?: string;
     editorProject?: any;
     watermarkRequired?: boolean;
+    sourceTextReview?:SourceTextReviewNotice|null;
   }> {
-    const clip = await ClipRenderService.getClip(clipId, userId);
+    let clip = await ClipRenderService.getClip(clipId, userId);
 
     // Get timing mode from transcript
     let timingMode = 'segment';
@@ -2352,7 +2639,11 @@ export class ClipRenderService {
     let editorProject: any = null;
     try {
       editorProject = await ProEditorService.getOrCreateEditorProject(clipId, userId);
+      // Completion may have won after the initial clip read but before the
+      // atomic editable read. Return its current clip revision, not v1 + editor v2.
+      if(config.pendingHookInitialization)clip=await ClipRenderService.getClip(clipId,userId);
     } catch (e: any) {
+      if(e?.code==='COLD_OPEN_TIMING_REVIEW_REQUIRED')throw e;
       logger.warn(`Could not load or create EditorProject for clip ${clipId}: ${e.message}`);
     }
 
@@ -2385,6 +2676,7 @@ export class ClipRenderService {
       renderedPreviewUrl,
       editorProject,
       watermarkRequired,
+      sourceTextReview:sourceTextReviewNotice(clip),
     };
   }
 
@@ -2523,6 +2815,15 @@ export class ClipRenderService {
    */
   public static hasCustomProEdits(project: any, clip?: any): boolean {
     if (!project || !Array.isArray(project.tracks)) return false;
+    // An explicitly empty/hidden base must not bypass the compiler and reveal source.
+    if (primaryVisibleVideoItems(project).length === 0) return true;
+    const primaryTrack=project.tracks.find((t:any)=>t.type==='VIDEO'&&!t.hidden);
+    // Secondary visible video and overlay layers are Pro-only composition,
+    // regardless of display name or unrelated edits on their items.
+    if(project.tracks.some((t:any)=>!t.hidden&&(t.type==='OVERLAY'||t.type==='VIDEO'&&t!==primaryTrack)&&
+       t.items?.some((i:any)=>!i.hidden)))return true;
+    if(primaryTrack?.muted||primaryTrack?.items?.some((i:any)=>!i.hidden&&i.muted))return true;
+    if (usesGeneratedSliceGraph(primaryVisibleVideoItems(project),project.canvas?.duration)) return true;
 
     const clipStart = Number(clip?.start_seconds || 0);
     const trimStart = Number(clip?.trim_start_offset || 0);
@@ -2555,8 +2856,11 @@ export class ClipRenderService {
           const cropMode = i.crop?.mode;
           const cropScale = Number(i.crop?.scale ?? 1);
           const hasCustomCrop = Boolean(
-            i.crop && ((cropMode && cropMode !== 'fill') || Math.abs(cropScale - 1) > 0.001)
+            i.crop && ((cropMode && cropMode !== 'fill') || Math.abs(cropScale - 1) > 0.001 ||
+              Math.abs(Number(i.crop.focusX ?? .5)-.5)>.000001 || Math.abs(Number(i.crop.focusY ?? .5)-.5)>.000001)
           );
+          // A framing window (valid or not) only compiles in the Pro graph: force it, and let the compiler reject invalid ones.
+          const hasFramingWindow = i.framing_window !== undefined;
           const hasModifiedTimelineStart = i.timeline_start !== 0;
           const hasModifiedSourceStart =
             clip &&
@@ -2564,6 +2868,7 @@ export class ClipRenderService {
             Math.abs(i.source_start - expectedBaseSourceStart) > 0.05;
 
           return (
+            Boolean(i.is_freeze || i.is_title_card) ||
             hasKeyframes ||
             hasEffects ||
             hasColor ||
@@ -2571,6 +2876,15 @@ export class ClipRenderService {
             hasCustomSpeed ||
             hasCustomAudio ||
             hasCustomCrop ||
+            hasFramingWindow ||
+            // Manual tracker evidence is read only by the saved Pro compiler,
+            // including its existing source-time bounds and loss fallback.
+            i.tracker?.enabled===true ||
+            // Panels are a saved Pro-only channel, including unassigned views
+            // which must reach the compiler's existing export review gate.
+            i.panels != null ||
+            Boolean(i.scene_layout_overrides?.length) ||
+            i.crop_config?.layout_mode_source==='auto' ||
             hasModifiedTimelineStart ||
             hasModifiedSourceStart
           );

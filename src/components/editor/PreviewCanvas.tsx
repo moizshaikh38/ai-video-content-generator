@@ -1,3 +1,26 @@
+import {presentSeek} from '../../lib/presentationSeek';
+import {usesAutomaticSourceClock} from '../../../server/src/shared/automaticSourceClock';
+import {automaticShotPreviewTime} from '../../../server/src/shared/shotFrameClock';
+import {boundCutLocalRecoveryPlan,cutLocalRecoveryTimelineEligible} from '../../../server/src/shared/cutLocalRecoveryTimeline';
+import {SecondaryVideoPreview} from './SecondaryVideoPreview';
+import{previewWheelCrop}from'../../../server/src/shared/previewWheelCrop';
+import{InlineSourceCrop}from'./InlineSourceCrop';
+import {dragPlacement,placementSupported,placementPixels,materializeFit,sourcePreviewStyle,type ManualVideoPlacement,type ManualSourceCrop} from '../../../server/src/shared/manualVideoPlacement';
+import {bareSmartSplitReviewForItem,type BareSmartSplitReview} from '../../../server/src/shared/automaticSplitEvidence';
+import{suppressStaleCaptionEmojis}from'../../../server/src/shared/sparseCaptionEmojiProject';
+import {automaticFitFocusY} from '../../../server/src/shared/automaticFitGeometry';
+import {needsAutomaticFitFallback,previewLayoutForResolvedShot,previewShotOwnedElsewhere,resolveLowConfidencePreviewFallback} from '../../../server/src/shared/automaticPreviewFallback';
+import {previewBackdropBlurPx,PREVIEW_BACKDROP_COLOR_MATRIX} from '../../../server/src/shared/blurBackdropPreview';
+import {mirrorDecodedFrames} from '../../lib/decodedFrameMirror';
+import {trackerHandoffSpec,trackerHandoffRect} from '../../../server/src/shared/trackerHandoff';
+import {presentFit43} from '../../../server/src/shared/automaticLayoutPolicy';
+import {resolveSceneLayoutItem} from '../../../server/src/shared/sceneLayoutOverrides';
+import {freezeAutomaticPlan,freezeAutomaticKeyframes} from '../../../server/src/shared/automaticFraming';
+import { framingWindowRect, validateFramingWindow } from '../../../server/src/shared/framingWindow';
+import { SceneLayoutMenu } from './SceneLayoutMenu';
+import { readItemLayout, type SceneLayout } from '../../lib/itemLayout';
+import { applySceneCaptionPlacement,captionPersistedPanelWindows,captionCompositionWindows,finalizeAutomaticFitCaptionGrowth } from '../../../server/src/shared/sceneCaptionPlacement';
+import {effectiveContentLayout, type ContentFramingDecision} from '../../../server/src/shared/contentFramingDecision';
 import React, { useRef, useState, useEffect, useMemo } from 'react';
 import {
   Layers,
@@ -24,11 +47,18 @@ import {
   getEditorCaptionPresetId,
 } from '../../lib/captionPresets';
 import { computeCanvasFitScale } from '../../lib/canvasFit';
-import { attributeCueSpeaker, SPEAKER1_POSITION_Y } from '../../../server/src/shared/speakerCaptionSplit';
 import { interpolateReframeCenter } from '../../../server/src/shared/reframeInterpolation';
 import { CaptionPresetRenderer } from './CaptionPresetRenderer';
+import { BackgroundControl } from './BackgroundControl';
+import { TrackerControl } from './TrackerControl';
+import { CropBoxControl } from './CropBoxControl';
+import { PanelsPreview } from './PanelsPreview';
+import { normalizePanels, materializePanels, panelTargetRects, panelPixelRects,  PANEL_LABELS } from '../../../server/src/shared/panelLayouts';
+import { FIT_BAND_ASPECT, effectiveFitBand, fitBandApplies } from '../../../server/src/shared/fitBand';
 
 interface PreviewCanvasProps {
+  geometryOutputSize?:{width:number;height:number};
+  contentFramingDecision?: ContentFramingDecision | null;
   project: EditorProject;
   playhead: number;
   isPlaying?: boolean;
@@ -41,20 +71,32 @@ interface PreviewCanvasProps {
   selectedItemId: string | null;
   onSelectItem: (itemId: string | null) => void;
   onDeleteItem?: (itemId: string) => void;
+  onTurnOffHook?: (itemId: string) => void;
+  onTurnOffCaptions?: () => void;
+  onUpdateItemPlacement?: (itemId:string,placement:ManualVideoPlacement|undefined,options?:UpdateProjectOptions,source?:ManualSourceCrop)=>void;
   onUpdateItemTransform: (itemId: string, transform: any, options?: UpdateProjectOptions) => void;
   // Preview-first crop override: dragging the base video pans the per-item crop
   // focus (EditorTrackItem.crop.focusX/focusY), which the render compiler honors
   // ahead of the auto face track.
+  onBeginCrop?: () => number | null;
   onUpdateItemCrop?: (
     itemId: string,
     crop: { mode: 'fit' | 'fill' | 'blur' | 'custom'; focusX: number; focusY: number; scale?: number },
     options?: UpdateProjectOptions
   ) => void;
+  /** Multi-panel scene: update one scene's per-panel crops. */
+  onUpdateItemPanels?: (itemId: string, panels: NonNullable<EditorTrackItem['panels']>, options?: UpdateProjectOptions, sourceRange?: {start:number;end:number}) => void;
   onCommitProject?: (preOperationProject: EditorProject) => void;
   showSafeGuides: boolean;
   onToggleSafeGuides?: () => void;
   onChangeAspectRatio?: (aspectRatio: ClipAspectRatio) => void;
   onUpdateCropMode?: (mode: 'center' | 'fit' | 'blur' | 'smart') => void;
+  /** Set ONE scene's layout (all Opus layouts). When provided the toolbar Layout button opens the full picker. */
+  onPickSceneLayout?: (itemId: string, layout: SceneLayout) => void;
+  onPickWholeClipLayout?:(layout:SceneLayout)=>void;
+  onUpdateCanvas?: (patch: Partial<EditorProject['canvas']>) => void;
+  clipId?: string;
+  onSetTracker?: (target: { itemId: string | null; isCurrent?:()=>boolean }, tracker: import('../../types').EditorSubjectTracker | null) => void;
   /**
    * Smart-reframe track for the base video (clip-level, mode 'smart'). When
    * present and the item carries no manual crop override, the base video pans
@@ -67,6 +109,8 @@ interface PreviewCanvasProps {
     clipStartSec?: number;
   } | null;
   videoRef: React.RefObject<HTMLVideoElement>;
+  /** Clock identity of the render that computed targetVideoTime (from useEditorPlayback). */
+  presentationClock?: string;
   cues: TimedCaptionCue[];
   /**
    * Split-layout caption zones (mirrors the export's speakerSplit path):
@@ -76,11 +120,44 @@ interface PreviewCanvasProps {
    */
   speakerSplit?: {
     keyframes: Array<{ time: number; centerX: number }>;
+    layoutMode?: string | null;
     speaker1X?: number | null;
     speaker2X?: number | null;
+    /** Server-computed split framing geometry (mirrors the export's zoom and
+     * per-speaker x/y anchors). Null = legacy anchor-only split preview. */
+    splitGeometry?: {
+      speaker1: { x: number; y: number; windowW: number };
+      speaker2: { x: number; y: number; windowW: number };
+    } | null;
   } | null;
+  /** Free-plan exports burn a VireoClip badge; preview mirrors it (animated
+   * like the export) while showing the clean source. Rendered previews
+   * already carry the burned badge, so the overlay hides there. */
+  watermarkRequired?: boolean;
+  /** Server-computed group framing for multi-person single-view (same helper
+   * the export's buildGroupFitFilter uses): blur backdrop + the group window
+   * fitted to canvas width at 42% height. Null = tight tracking preview. */
+    shotComposition?: Array<{start:number;end:number;kind:'group'|'solo'|'fit';split?:{speaker1X:number;speaker2X:number;dividerX:number;focusPanels?:import('../../../server/src/shared/panelLayouts').ItemPanels};contextStatus?:string;uncertainty?:string;presentationProtection?:import('../../../server/src/shared/automaticLayoutPolicy').PresentationProtection;windowW:number;windowH:number;keyframes:Array<{time:number;centerX:number;centerY:number}>}> | null;
+  bareSmartSplitReview?: BareSmartSplitReview | null;
+  compositionClipStart?: number;
+  autoCandidateEnabled?:boolean;
+  automaticSourceClockCandidate?:boolean;
+  autoCandidateMixed?:boolean;
+  onSetAutoCandidate?:(enabled:boolean)=>void;
+  onSetAutomaticFraming?: (itemId:string|null,enabled:boolean,sourceTime:number)=>void;
+  groupReframe?: {
+    keyframes: Array<{ time: number; centerX: number; centerY: number }>;
+    windowW: number;
+    /** Export-mirrored composition window height (fraction of source height). */
+    windowH?: number;
+    sourceWidth: number;
+    sourceHeight: number;
+  } | null;
+  /** Server-side tracking floor: weak dominant track exports as blur, preview mirrors it. */
+  automaticPlanReviewRequired?:boolean;
+  lowConfidenceTrack?: boolean;
   onUpdateCaptionPosition?: (
-    pos: { x?: number; y?: number; cueId?: string; fontSize?: number } | number,
+    pos: { x?: number; y?: number; cueId?: string; resetCuePosition?: boolean; fontSize?: number } | number,
     options?: UpdateProjectOptions
   ) => void;
 }
@@ -167,6 +244,7 @@ function cssColorFilters(item?: EditorTrackItem | null): string | undefined {
 }
 
 export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
+  geometryOutputSize,
   project,
   playhead,
   isPlaying,
@@ -179,17 +257,41 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
   selectedItemId,
   onSelectItem,
   onDeleteItem,
+  onTurnOffHook,
+  onTurnOffCaptions,
+  onUpdateItemPlacement,
   onUpdateItemTransform,
   onUpdateItemCrop,
+  onBeginCrop,
+  onUpdateItemPanels,
   onCommitProject,
   showSafeGuides,
   onToggleSafeGuides,
   onChangeAspectRatio,
   onUpdateCropMode,
+  onPickSceneLayout,
+  onPickWholeClipLayout,
+  onUpdateCanvas,
+  clipId,
+  onSetTracker,
   smartReframe,
   videoRef,
-  cues,
+  presentationClock,
+  cues: rawCues,
   speakerSplit,
+  watermarkRequired = false,
+  groupReframe = null,
+  contentFramingDecision = null,
+  shotComposition: incomingShotComposition = null,
+  bareSmartSplitReview = null,
+  compositionClipStart = 0,
+  onSetAutomaticFraming,
+  autoCandidateEnabled,
+  automaticSourceClockCandidate=false,
+  autoCandidateMixed,
+  onSetAutoCandidate,
+  lowConfidenceTrack = false,
+  automaticPlanReviewRequired = false,
   onUpdateCaptionPosition,
 }) => {
   const canvasContainerRef = useRef<HTMLDivElement>(null);
@@ -204,6 +306,8 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
   useEffect(() => {
     projectRef.current = project;
   }, [project]);
+  const playheadRef = useRef(playhead);
+  useEffect(() => { playheadRef.current = playhead; }, [playhead]);
 
   // Track the stage viewport's available size so the canvas can scale to fill it responsively.
   useEffect(() => {
@@ -242,6 +346,14 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
   } | null>(null);
   const preCropProjectRef = useRef<EditorProject | null>(null);
   const suppressClickAfterCropDragRef = useRef<boolean>(false);
+  const suppressClickAfterCaptionTapRef = useRef<boolean>(false);
+  const isCoarsePointer = typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches;
+
+  useEffect(() => {
+    const clearSuppress = () => { suppressClickAfterCaptionTapRef.current = false; };
+    window.addEventListener('pointerdown', clearSuppress, true);
+    return () => window.removeEventListener('pointerdown', clearSuppress, true);
+  }, []);
   // Wheel zoom: transient crop.scale changes while scrolling, one history
   // entry committed after the wheel goes idle.
   const cropZoomCommitTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -254,20 +366,14 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
     if (!v || !onUpdateItemCrop) return;
     const handleWheel = (e: WheelEvent) => {
       if (viewMode !== 'edit') return;
-      e.preventDefault();
       const proj = projectRef.current;
-      const item = proj?.tracks.find((t) => t.type === 'VIDEO')?.items[0];
-      if (!proj || !item) return;
+      const target=previewWheelCrop(proj,playheadRef.current,e.deltaY);
+      if(!target)return;
+      e.preventDefault();
       if (!preCropProjectRef.current) {
         preCropProjectRef.current = JSON.parse(JSON.stringify(proj));
       }
-      const cur = item.crop?.scale ?? 1;
-      const next = Math.min(4, Math.max(1, Number((cur * (e.deltaY < 0 ? 1.1 : 1 / 1.1)).toFixed(3))));
-      onUpdateItemCrop(
-        item.id,
-        { mode: item.crop?.mode ?? ((item as any).crop_mode === 'fit' ? 'fit' : 'custom'), focusX: item.crop?.focusX ?? 0.5, focusY: item.crop?.focusY ?? 0.5, scale: next },
-        { recordHistory: false, markAsDirty: false }
-      );
+      onUpdateItemCrop(target.itemId,target.crop,{recordHistory:false,markAsDirty:false});
       if (cropZoomCommitTimer.current) clearTimeout(cropZoomCommitTimer.current);
       cropZoomCommitTimer.current = setTimeout(() => {
         if (preCropProjectRef.current && onCommitProject) {
@@ -367,47 +473,74 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
     };
   }, [captionItem, project.canvas.aspect_ratio]);
 
-  for (const track of project.tracks) {
+  const primaryVideoTrack=project.tracks.find(t=>t.type==='VIDEO'&&!t.hidden);
+  const secondaryVideoItems:EditorTrackItem[]=[];
+  for (const track of suppressStaleCaptionEmojis(project).tracks) {
     if (track.hidden) continue;
     for (const item of track.items) {
       if (item.hidden) continue;
-      if (playhead >= item.timeline_start && playhead <= item.timeline_end) {
-        if (track.type === 'VIDEO') activeVideoItems.push(item);
+      if (playhead >= item.timeline_start && (playhead < item.timeline_end || (playhead === project.canvas.duration && playhead === item.timeline_end))) {
+        if (track.type === 'VIDEO') {if(track===primaryVideoTrack)activeVideoItems.push(resolveSceneLayoutItem(item,item.source_start+(playhead-item.timeline_start)*(item.speed?.speed||1)));else secondaryVideoItems.push(item);}
         else if (track.type === 'TEXT') activeTextItems.push(item);
         else if (track.type === 'IMAGE' || track.type === 'OVERLAY') activeOverlayItems.push(item);
       }
     }
   }
+  // Layout/crop/band/split state is PER SCENE: read the item under the playhead (the export compiles per item),
+  // falling back to the first video item only when the playhead is outside every item.
+  const layoutBtnRef = React.useRef<HTMLButtonElement>(null);
+  const [layoutAnchor, setLayoutAnchor] = React.useState<DOMRect | null>(null);
+  const [mobileFramingToolsOpen, setMobileFramingToolsOpen] = useState(false);
+  const baseVideoItem: EditorTrackItem | undefined = activeVideoItems[0] ?? primaryVideoTrack?.items.find(i=>!i.hidden);
+  // Resolve the current local scene, not a saved-project map. Pending manual
+  // choices take priority immediately; the source-bound plan keeps its clock.
+  const shotComposition: PreviewCanvasProps['shotComposition'] = boundCutLocalRecoveryPlan(bareSmartSplitReviewForItem(baseVideoItem,bareSmartSplitReview,compositionClipStart) ?? incomingShotComposition,cutLocalRecoveryTimelineEligible(project,compositionClipStart,(incomingShotComposition?.[incomingShotComposition.length-1]?.end)||project.canvas.duration));
+  // The rendered export preview already contains the panels; only compose them live from the clean source.
+  const videoCropLocked = Boolean(baseVideoItem?.locked || project.tracks.some(t => t.locked && t.items.some(i => i.id === baseVideoItem?.id)));
+  const manualPanels = viewMode === 'export_review' && renderedPreviewUrl ? null : normalizePanels((baseVideoItem as any)?.panels);
 
-  const backdropVideoRef = useRef<HTMLVideoElement | null>(null);
-  const splitBottomRef = useRef<HTMLVideoElement | null>(null);
+  const backdropColorFilterId = 'vireo-backdrop-'+React.useId().replace(/:/g,'');
+  const backdropVideoRef = useRef<HTMLCanvasElement | null>(null);
+  const splitBottomRef = useRef<HTMLCanvasElement | null>(null);
   const [videoDims, setVideoDims] = useState<{ w: number; h: number } | null>(null);
 
   const primaryVideoCropMode = useMemo(() => {
-    const videoTrack = project.tracks.find((t) => t.type === 'VIDEO');
-    const item = videoTrack?.items[0];
+    const item = baseVideoItem;
     // Match the export compiler: item.crop.mode wins; legacy crop_mode only
     // applies when no explicit crop exists. 'fit' letterboxes, 'blur' is a
     // blurred-pad letterbox, everything else covers.
     if (item?.crop?.mode) return item.crop.mode === 'fit' ? 'fit' : item.crop.mode === 'blur' ? 'blur' : 'fill';
+    if((item as any)?.crop_config?.layout_mode_source==='auto'&&!shotComposition?.length&&!smartReframe?.keyframes?.length&&!groupReframe?.keyframes?.length)return 'fill';
     return (item as any)?.crop_mode === 'fit' ? 'fit' : 'fill';
-  }, [project.tracks]);
+  }, [baseVideoItem,shotComposition,smartReframe,groupReframe]);
 
+  const missingAutomaticCamera=needsAutomaticFitFallback((baseVideoItem as any)?.crop_config?.layout_mode_source==='auto',shotComposition,smartReframe?.keyframes,groupReframe?.keyframes);
+  const rawPlan=automaticPlanReviewRequired?[{start:0,end:Math.max(project.canvas.duration||1,(baseVideoItem?.source_end||0)-compositionClipStart,1),kind:'fit' as const,windowW:1,windowH:1,keyframes:[{time:0,centerX:.5,centerY:.5}],contextStatus:'unresolved-review-required',uncertainty:'Source or scene configuration needs review.'}]:shotComposition?.length?shotComposition:(missingAutomaticCamera&&videoDims?[{start:0,end:Math.max(project.canvas.duration||1,1),kind:'fit' as const,windowW:1,windowH:1,keyframes:[{time:0,centerX:.5,centerY:.5}]}]:[]);
+  const effectiveShotComposition = freezeAutomaticPlan(automaticPlanReviewRequired?rawPlan:presentFit43(rawPlan,videoDims?.w||1920,videoDims?.h||1080),baseVideoItem?.automatic_framing,compositionClipStart);
+  const shotSourceTime = (baseVideoItem?.source_start || 0) + (playhead-(baseVideoItem?.timeline_start||0)) * (baseVideoItem?.speed?.speed||1);
+  const shotRelativeTime = usesAutomaticSourceClock(baseVideoItem as any,automaticSourceClockCandidate) ? automaticShotPreviewTime(effectiveShotComposition,shotSourceTime,baseVideoItem.source_start||0,baseVideoItem.timeline_start||0,playhead,baseVideoItem.speed?.speed||1,compositionClipStart,project.canvas.fps||30) : Math.max(0,shotSourceTime-compositionClipStart);
+  const activePlanShot = !previewShotOwnedElsewhere(baseVideoItem) && !manualPanels
+    ? effectiveShotComposition.find(s=>shotRelativeTime>=s.start&&shotRelativeTime<s.end&&(!(s as any).requiredAspect||(s as any).requiredAspect===project.canvas.aspect_ratio)) : undefined;
+  const automaticMultiPanels: NonNullable<EditorTrackItem['panels']> | null = activePlanShot?.split?.focusPanels && ['three','four','gameplay'].includes(activePlanShot.split.focusPanels.layout) ? activePlanShot.split.focusPanels : null;
+  const activePanels = manualPanels || (viewMode === 'export_review' && renderedPreviewUrl ? null : automaticMultiPanels);
+  // Applying a displayed Auto Gameplay crop is an explicit manual choice.
+  // Keep its source-shot scope; opening/canceling does not adopt anything.
+  const automaticPanelEditRange = !manualPanels && activePanels?.layout==='gameplay' && activePlanShot && activePanels.slots.every(s=>s.set&&s.sourceRect) && Number.isFinite(activePlanShot.start) && Number.isFinite(activePlanShot.end)
+    ? {start:compositionClipStart+activePlanShot.start,end:compositionClipStart+activePlanShot.end} : undefined;
   // Framing layout pick (Framing panel): 'split' renders a two-speaker
   // top/bottom stack mirroring the export's buildSplitPodcastFilter.
   const primaryLayoutMode = useMemo(() => {
-    const item = project.tracks.find((t) => t.type === 'VIDEO')?.items[0];
-    return ((item as any)?.layout_mode as string | undefined) || 'track';
-  }, [project.tracks]);
+    if(automaticPlanReviewRequired)return 'track';
+    return previewLayoutForResolvedShot(effectiveContentLayout(baseVideoItem,contentFramingDecision,speakerSplit?.layoutMode??null),activePlanShot,Boolean(viewMode === 'export_review' && renderedPreviewUrl),previewShotOwnedElsewhere(baseVideoItem)); 
+  }, [baseVideoItem,contentFramingDecision,speakerSplit?.layoutMode,activePlanShot,viewMode,renderedPreviewUrl,automaticPlanReviewRequired]);
 
   const splitAnchors = useMemo(() => {
-    const item = project.tracks.find((t) => t.type === 'VIDEO')?.items[0];
-    const splitCfg = (item as any)?.crop_config?.split;
+    const splitCfg = activePlanShot?.split || (baseVideoItem as any)?.crop_config?.split;
     return {
       speaker1X: Number(splitCfg?.speaker1X) || 0.25,
       speaker2X: Number(splitCfg?.speaker2X) || 0.75,
     };
-  }, [project.tracks]);
+  }, [baseVideoItem,activePlanShot]);
 
   // CSS object-position x matching the export's speaker-centered crop window:
   // export crops x = in_w*spkX - out_w/2 (clamped); CSS p% places the window at
@@ -424,90 +557,106 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
     return `${(p * 100).toFixed(2)}%`;
   };
 
-  // Blur band anchor (mirrors CaptionService.computeBlurFitBandAnchor): on a blur
-  // layout the default caption position lands on the blurred fill in export, so
-  // the export anchors the block's bottom edge just inside the fitted content
-  // band. The preview must show the same placement - but only for the DEFAULT
-  // position: an explicit choice (provenance flag, numeric position_y, non-bottom
-  // position, or a dragged transform other than the materialized 500px default)
-  // always wins, exactly as in captionService.
-  const captionBandAnchorY = useMemo(() => {
-    if (primaryVideoCropMode !== 'blur' || !videoDims || videoDims.w <= 0 || videoDims.h <= 0) return undefined;
-    const cap = captionItem?.caption;
-    const capPos = cap?.position || 'bottom';
-    if (capPos !== 'bottom') return undefined;
-    if (cap?.position_explicit === true) return undefined;
-    if (cap?.position_y !== undefined) return undefined;
-    const ty = captionItem?.transform?.position_y;
-    if (ty !== undefined && Math.abs(ty - 500) > 0.5) return undefined;
-    const isPortrait = project.canvas.aspect_ratio !== '16:9';
-    const playRes = project.canvas.aspect_ratio === '1:1' ? { x: 1080, y: 1080 } : isPortrait ? { x: 1080, y: 1920 } : { x: 1920, y: 1080 };
-    const scale = Math.min(playRes.x / videoDims.w, playRes.y / videoDims.h);
-    const fitH = videoDims.h * scale;
-    if (fitH >= playRes.y - 1) return undefined; // source fills the canvas vertically: no band
-    const bandBottom = (playRes.y + fitH) / 2;
-    const targetY = bandBottom - Math.max(24, fitH * 0.08);
-    return Math.min(0.92, Math.max(0.08, targetY / playRes.y));
-  }, [primaryVideoCropMode, videoDims, captionItem, project.canvas.aspect_ratio]);
+  // Per-panel view when the server supplied split framing geometry: mirrors
+  // the export's zoom (scale height = srcH * 1080 / (windowW * srcW), min the
+  // panel height) and anchors the panel on the speaker's measured x/y instead
+  // of legacy X-only anchoring at vertical center. The object-position keeps
+  // the anchor at panel center, so scaling about 50% 50% tracks the export's
+  // clamped crop window around the same point.
+  const splitGeometryView = (
+    geometry: { x: number; y: number; windowW: number } | undefined,
+    panel = 0,
+  ): { left: string; top: string; width: string; height: string; panelH: number; clipPath?: string } | null => {
+    if (!videoDims || videoDims.w <= 0 || videoDims.h <= 0) return null;
+    const item = baseVideoItem;
+    const cfg = activePlanShot?.split ? {...activePlanShot.split,fit:'contain'} : (item as any)?.crop_config?.split;
+    const focus=activePlanShot?.split?.focusPanels;
+    if(focus){
+      const dims=getAspectRatioDimensions(),boxW=parseFloat(dims.width)||360,boxH=(parseFloat(dims.height)||640)/2;
+      // Use the export tier for identical integer view rounding.
+      // Balanced fixture tier parity is pinned by the composition tests.
+      const numeric: import('../../../server/src/shared/numericPanelGeometry').NumericPanelGeometry | undefined = materializePanels(focus,videoDims.w,videoDims.h,geometryOutputSize?.width||1080,geometryOutputSize?.height||1920);
+      const r=numeric?.panels[panel]?.view;
+      if(!r)return null;
+      const z=boxW/r.w,elW=videoDims.w*z,elH=videoDims.h*z;
+      return {left:`${-r.x*z}px`,top:`${-r.y*z}px`,width:`${elW}px`,height:`${elH}px`,panelH:boxH,
+        clipPath:`inset(${r.y/videoDims.h*100}% ${(videoDims.w-r.x-r.w)/videoDims.w*100}% ${(videoDims.h-r.y-r.h)/videoDims.h*100}% ${r.x/videoDims.w*100}%)`};
+    }
+    if (cfg?.fit === 'contain') {
+      const dims = getAspectRatioDimensions();
+      const boxW = parseFloat(dims.width) || 360;
+      const boxH = (parseFloat(dims.height) || 640) / 2;
+      const divider = Math.min(0.95, Math.max(0.05, Number(cfg.dividerX) || (splitAnchors.speaker1X + splitAnchors.speaker2X) / 2));
+      const anchor = panel === 0 ? splitAnchors.speaker1X : splitAnchors.speaker2X;
+      const start = anchor < divider ? 0 : divider;
+      const end = anchor < divider ? divider : 1;
+      const z = Math.min(boxW / ((end - start) * videoDims.w), boxH / videoDims.h);
+      const elW = videoDims.w * z, elH = videoDims.h * z;
+      return { left: `${((boxW - (end - start) * elW) / 2 - start * elW).toFixed(2)}px`,
+        top: `${((boxH - elH) / 2).toFixed(2)}px`, width: `${elW.toFixed(2)}px`, height: `${elH.toFixed(2)}px`, panelH: boxH,
+        clipPath: `inset(0 ${(1-end)*100}% 0 ${start*100}%)` };
+    }
+    if (!geometry) return null;
+    const dims = getAspectRatioDimensions();
+    const boxW = parseFloat(dims.width) || 360;
+    const boxH = (parseFloat(dims.height) || 640) / 2;
+    const clampW = Math.min(0.95, Math.max(0.05, geometry.windowW));
+    // Exact mirror of buildSplitPodcastFilter: scale so the window fills the
+    // panel (height bound by the panel), then crop a panel-sized window whose
+    // center is the speaker anchor, edge-clamped like ffmpeg's crop x/y.
+    const z = Math.max(boxH, (videoDims.h * boxW) / (clampW * videoDims.w)) / videoDims.h;
+    const elW = videoDims.w * z;
+    const elH = videoDims.h * z;
+    const winL = Math.min(Math.max(geometry.x * elW - boxW / 2, 0), Math.max(0, elW - boxW));
+    const winT = Math.min(Math.max(geometry.y * elH - boxH / 2, 0), Math.max(0, elH - boxH));
+    return {
+      left: `${(-winL).toFixed(1)}px`,
+      top: `${(-winT).toFixed(1)}px`,
+      width: `${elW.toFixed(1)}px`,
+      height: `${elH.toFixed(1)}px`,
+      panelH: boxH,
+    };
+  };
+  const splitView1 = splitGeometryView(speakerSplit?.splitGeometry?.speaker1);
+  const splitView2 = splitGeometryView(speakerSplit?.splitGeometry?.speaker2, 1);
 
-  // Legacy overlay path: same band anchor as the preset path.
-  const effectiveCaptionCoords = useMemo(
-    () =>
-      captionBandAnchorY !== undefined
-        ? { x: currentCaptionCoords.x, y: captionBandAnchorY, anchorY: 'bottom' as const }
-        : currentCaptionCoords,
-    [currentCaptionCoords, captionBandAnchorY]
+  // Source dimensions come from the active media element. Layout windows are
+  // the edited VIDEO timeline, shared with export, never the original source clock.
+  const placementStyle = resolveEditorCaptionStyle(captionItem?.caption, project.canvas.aspect_ratio, captionItem?.transform);
+  const cues = useMemo(() => applySceneCaptionPlacement(rawCues, {
+    project, sourceWidth: videoDims?.w, sourceHeight: videoDims?.h,
+    fallbackLayout: primaryLayoutMode,
+    automaticWindows:[...captionPersistedPanelWindows(project,videoDims?.w||0,videoDims?.h||0,geometryOutputSize),...captionCompositionWindows(project,effectiveShotComposition,compositionClipStart,videoDims?.w||0,videoDims?.h||0,geometryOutputSize,automaticSourceClockCandidate)],
+    fontSize: placementStyle?.fontSize ?? captionItem?.caption?.font_size,
+    maxCharsPerLine: placementStyle?.maxCharsPerLine,
+    maxLines: placementStyle?.maxLines ?? captionItem?.caption?.max_lines,
+  }), [rawCues, project, videoDims, geometryOutputSize, primaryLayoutMode, shotComposition, effectiveShotComposition, compositionClipStart, automaticSourceClockCandidate, captionItem, placementStyle?.fontSize, placementStyle?.maxLines, placementStyle?.maxCharsPerLine]);
+  // Gallery presets render through the shared preset engine (same cue grouping, timing,
+  // geometry and colors as the ASS export). Legacy styles keep the overlay below.
+  const captionData = captionItem?.caption;
+  const captionTransform = captionItem?.transform;
+  const aspectRatio = project.canvas.aspect_ratio;
+  const presetStyle = useMemo(
+    () => resolveEditorCaptionStyle(captionData, aspectRatio, captionTransform),
+    [captionData, aspectRatio, captionTransform]
   );
+  // Bound each existing edited cue independently. Never merge scene/position/override boundaries.
+  const presetCues = presetStyle ? finalizeAutomaticFitCaptionGrowth(cues.flatMap(cue => cue.presetOverride && cue.presetOverride !== presetStyle.presetId ? [cue]
+      : regroupCuesForPreset([cue], presetStyle).cues.map(part => ({...part, id: cue.id}))),presetStyle) : null;
 
-
-  // Find active caption cue
-  const activeCue = cues.find((c) => playhead >= c.start && playhead <= c.end);
-
-  // Split-zone captions (mirrors captionService's speakerSplit path): in the
-  // split layout, a cue attributed to the top-half speaker (nearest reframe
-  // keyframe to its start, distinguishable zones) renders with its bottom
-  // edge at position_y 0.4 - the upper-half band above the divider, exactly
-  // where the exported ASS places it. User/editor-positioned cues are never
-  // moved. Zone Xs prefer the analysis metadata, falling back to the saved
-  // crop anchors, same precedence as the export.
-  const splitCaptionCueY = (() => {
-    if (primaryLayoutMode !== 'split' || !speakerSplit || !activeCue) return undefined;
-    if (activeCue.position_x !== undefined || activeCue.position_y !== undefined) return undefined;
-    const speaker1X =
-      typeof speakerSplit.speaker1X === 'number' && Number.isFinite(speakerSplit.speaker1X)
-        ? speakerSplit.speaker1X
-        : splitAnchors.speaker1X;
-    const speaker2X =
-      typeof speakerSplit.speaker2X === 'number' && Number.isFinite(speakerSplit.speaker2X)
-        ? speakerSplit.speaker2X
-        : splitAnchors.speaker2X;
-    const attributed = attributeCueSpeaker(activeCue.start, speakerSplit.keyframes || [], { speaker1X, speaker2X });
-    return attributed === 'speaker1' ? SPEAKER1_POSITION_Y : undefined;
-  })();
+  const activeCue = (presetCues || cues).find(c => playhead >= c.start && playhead < c.end);
+  const splitCaptionCueY = undefined;
+  const effectiveCaptionCoords = {
+    x: activeCue?.position_x ?? currentCaptionCoords.x,
+    y: activeCue?.position_y ?? currentCaptionCoords.y,
+    anchorY: activeCue?.position_anchor ?? currentCaptionCoords.anchorY,
+  };
 
   // Intro/outro title card active at the playhead (full-frame colored card with text).
   const activeTitleCard = project.tracks
     .flatMap((t) => (t.hidden ? [] : t.items))
     .find((i) => i.is_title_card && playhead >= i.timeline_start && playhead <= i.timeline_end);
 
-  // Gallery presets render through the shared preset engine (same cue grouping, timing,
-  // geometry and colors as the ASS export). Legacy styles keep the overlay below.
-  const captionData = captionItem?.caption;
-  const captionTransform = captionItem?.transform;
-  const aspectRatio = project.canvas.aspect_ratio;
-  const presetStyle = useMemo(() => {
-    const st = resolveEditorCaptionStyle(captionData, aspectRatio, captionTransform);
-    if (st && captionBandAnchorY !== undefined) {
-      // ASS marginV anchors the block's BOTTOM edge; positionY is the bottom-edge
-      // fraction from the top (see resolveCaptionPreset's positionY mapping).
-      return { ...st, marginV: Math.round(st.playResY * (1 - captionBandAnchorY)) };
-    }
-    return st;
-  }, [captionData, aspectRatio, captionTransform, captionBandAnchorY]);
-  const presetCues = useMemo(
-    () => (presetStyle ? regroupCuesForPreset(cues, presetStyle).cues : null),
-    [cues, presetStyle]
-  );
 
   // Selected item reference
   const selectedItem = project.tracks
@@ -517,14 +666,6 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
   const isUsingRenderedPreview = viewMode === 'export_review' && Boolean(renderedPreviewUrl);
   const targetVideoTime = useMemo(() => {
     if (isUsingRenderedPreview) return playhead;
-    const backdrop = backdropVideoRef.current;
-    if (backdrop && videoRef.current && Math.abs(backdrop.currentTime - videoRef.current.currentTime) > 0.3) {
-      backdrop.currentTime = videoRef.current.currentTime;
-    }
-    const splitBottom = splitBottomRef.current;
-    if (splitBottom && videoRef.current && Math.abs(splitBottom.currentTime - videoRef.current.currentTime) > 0.3) {
-      splitBottom.currentTime = videoRef.current.currentTime;
-    }
     if (activeVideoItems[0]) {
       const item = activeVideoItems[0];
       // Freeze-frame still: hold the exact source frame for the whole span.
@@ -532,10 +673,10 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
         return (item as any).freeze_source_time ?? (item.source_start || 0);
       }
       const speed = item.speed?.speed || 1.0;
-      return (item.source_start || 0) + (playhead - item.timeline_start) * speed;
+      return !isPlaying&&usesAutomaticSourceClock(item as any,automaticSourceClockCandidate)&&!previewShotOwnedElsewhere(item)&&effectiveShotComposition.length ? compositionClipStart+shotRelativeTime : (item.source_start || 0) + (playhead - item.timeline_start) * speed;
     }
     return (sourceOffset || 0) + playhead;
-  }, [isUsingRenderedPreview, activeVideoItems, playhead, sourceOffset]);
+  }, [isUsingRenderedPreview, activeVideoItems, playhead, sourceOffset, effectiveShotComposition, compositionClipStart, shotRelativeTime, isPlaying, automaticSourceClockCandidate]);
 
   // Smart-reframe pan for the base video (mirrors the export's
   // buildSmartCropFilter crop window under a CSS cover fit). Applies only when
@@ -546,14 +687,27 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
   // proportion ((in_h-out_h)*cY), which is exactly CSS object-position's y
   // percentage semantics under cover fit.
   const smartPanPosition = (() => {
+    const trItem = activeVideoItems[0] as any;
+    const tr = trItem?.tracker;
+    if (tr?.enabled && tr.keyframes?.length && primaryVideoCropMode === 'fill' && primaryLayoutMode !== 'split' && videoDims && videoDims.w > 0 && videoDims.h > 0) {
+      const center = interpolateReframeCenter(tr.keyframes, targetVideoTime);
+      const dims = getAspectRatioDimensions();
+      const boxW = parseFloat(dims.width) || 360;
+      const boxH = parseFloat(dims.height) || 640;
+      const coverScale = Math.max(boxW / videoDims.w, boxH / videoDims.h);
+      const inW = videoDims.w * coverScale;
+      const px = inW > boxW ? Math.min(1, Math.max(0, (center.centerX * inW - boxW / 2) / (inW - boxW))) : 0.5;
+      return `${(px * 100).toFixed(2)}% ${(Math.min(1, Math.max(0, center.centerY)) * 100).toFixed(2)}%`;
+    }
     if (!smartReframe || !smartReframe.keyframes || smartReframe.keyframes.length === 0) return undefined;
     if (primaryLayoutMode !== 'track' || primaryVideoCropMode !== 'fill') return undefined;
+    if (lowConfidenceTrack) return undefined; // weak track exports as blur; group fit (if any) overrides at consumption
     const item = activeVideoItems[0] as any;
     const itemCropMode = item?.crop?.mode;
     if (itemCropMode && itemCropMode !== 'smart') return undefined;
     if (!videoDims || videoDims.w <= 0 || videoDims.h <= 0) return undefined;
     const reframeTime = targetVideoTime - (smartReframe.clipStartSec || 0);
-    const center = interpolateReframeCenter(smartReframe.keyframes, reframeTime);
+    const center = interpolateReframeCenter(freezeAutomaticKeyframes(smartReframe.keyframes,baseVideoItem?.automatic_framing,smartReframe.clipStartSec||0), reframeTime);
     const dims = getAspectRatioDimensions();
     const boxW = parseFloat(dims.width) || 360;
     const boxH = parseFloat(dims.height) || 640;
@@ -564,27 +718,116 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
     return `${(px * 100).toFixed(2)}% ${(py * 100).toFixed(2)}%`;
   })();
 
+  // Group-fit preview (mirrors buildGroupFitFilter): when the server says
+  // this multi-person clip exports as blur-fill group fit, the main video is
+  // oversized to the group window and positioned by the group midpoint
+  // keyframes, band resting at 42% canvas height, over the blurred backdrop.
+  const groupFitView = (() => {
+    if (isUsingRenderedPreview) return undefined;
+    const acceptedItem = activeVideoItems[0];
+    if (acceptedItem?.framing_window !== undefined && videoDims) {
+      const checked = validateFramingWindow(acceptedItem.framing_window, {item: acceptedItem as any, canvasAspect: project.canvas.aspect_ratio, decodedWidth: videoDims.w, decodedHeight: videoDims.h});
+      if (!checked.ok) return undefined;
+      const r = framingWindowRect(checked.value, acceptedItem.source_start, targetVideoTime - acceptedItem.source_start);
+      const dims = getAspectRatioDimensions(), bw = parseFloat(dims.width)||360, bh = parseFloat(dims.height)||640;
+      const scale = bw / r.w, eh = Math.round(videoDims.h * scale / 2) * 2;
+      const band = Math.round(r.h * scale / 2) * 2;
+      const shift = r.y * scale;
+      return {left: `${-r.x*scale}px`, top: `${(bh-band)*.42-shift}px`, width: `${Math.round(videoDims.w*scale/2)*2}px`, height: `${eh}px`, clipPath: `inset(${shift}px 0 ${Math.max(0,eh-shift-band)}px 0)`};
+    }
+    if ((activeVideoItems[0] as any)?.tracker?.enabled) {
+      const item=activeVideoItems[0] as any;
+      // Chrome reports481display rows for this480-row source with non-square SAR.
+      // Geometry stays in analyzed source pixels; accept only this rounding-size delta.
+      const rawW=item.tracker.source_width,rawH=item.tracker.source_height;
+      const dimsMatch=videoDims&&videoDims.w===rawW&&Math.abs(videoDims.h-rawH)<=1;
+      const spec=dimsMatch&&project.canvas.aspect_ratio==='9:16'&&!item.scene_layout_overrides?.length?trackerHandoffSpec(item,effectiveShotComposition,rawW,rawH,compositionClipStart):null;
+      const r=spec&&trackerHandoffRect(spec,targetVideoTime);
+      if(r&&videoDims){const dims=getAspectRatioDimensions(),bw=parseFloat(dims.width)||360,scale=bw/r.w;return {left:`${-r.x*scale}px`,top:`${-r.y*scale}px`,width:`${rawW*scale}px`,height:`${rawH*scale}px`,clipPath:'inset(0px)'};}
+      return undefined;
+    }
+    // Editor source timestamps are millisecond-rounded; analysis clip start
+    // may retain sub-millisecond precision. Clamp only that rounding sliver.
+    const relativeTime = shotRelativeTime;
+    const clipTime = relativeTime < 0 && relativeTime >= -.001 ? 0 : relativeTime;
+    const shot = effectiveShotComposition.find(s => clipTime >= s.start && clipTime < s.end)
+      ?? (effectiveShotComposition.length && clipTime >= effectiveShotComposition[effectiveShotComposition.length-1].end ? effectiveShotComposition[effectiveShotComposition.length-1] : undefined);
+    const geometry = shot || groupReframe;
+    if (!geometry || geometry.keyframes.length === 0) return undefined;
+    if (primaryLayoutMode !== 'track' || primaryVideoCropMode !== 'fill') return undefined;
+    const item = activeVideoItems[0] as any;
+    const itemCropMode = item?.crop?.mode;
+    if (itemCropMode && itemCropMode !== 'smart') return undefined;
+    if (!videoDims || videoDims.w <= 0 || videoDims.h <= 0) return undefined;
+    const dims = getAspectRatioDimensions();
+    const boxW = parseFloat(dims.width) || 360;
+    const boxH = parseFloat(dims.height) || 640;
+    const windowW = Math.min(1, Math.max(0.01, geometry.windowW));
+    const elW = boxW / windowW;
+    const elH = (elW * videoDims.h) / videoDims.w;
+    // Mirror buildGroupFitFilter's composition window: adaptive height when
+    // the server computed one from face sizes, else the legacy 4:3 window
+    // (winH clamped to the source height).
+    const winH = geometry.windowH !== undefined
+      ? Math.min(videoDims.h, Math.round(geometry.windowH * videoDims.h))
+      : Math.min(videoDims.h, Math.round(windowW * videoDims.w * 0.75));
+    const bandH = boxW * (winH / (windowW * videoDims.w));
+    const center = interpolateReframeCenter(shot ? geometry.keyframes : freezeAutomaticKeyframes(geometry.keyframes,baseVideoItem?.automatic_framing,compositionClipStart), clipTime);
+    const cx = Math.min(0.95, Math.max(0.05, center.centerX));
+    const cy = Math.min(0.95, Math.max(0.05, center.centerY));
+    const left = Math.min(0, Math.max(boxW - elW, -(cx * elW - boxW / 2)));
+    const bandTop = (boxH - bandH) * automaticFitFocusY(project.canvas.aspect_ratio);
+    // Mirror the export's clamped window: the band shows source rows
+    // [shift, shift+bandH] of the oversized element, shift edge-clamped.
+    const shift = Math.min(Math.max(cy * elH - bandH / 2, 0), Math.max(0, elH - bandH));
+    const top = bandTop - shift;
+    return { left: `${left.toFixed(1)}px`, top: `${top.toFixed(1)}px`, width: `${elW.toFixed(1)}px`, height: `${elH.toFixed(1)}px`, clipPath: `inset(${shift.toFixed(1)}px 0 ${Math.max(0,elH-shift-bandH).toFixed(1)}px 0)` };
+  })();
+
+  const autoShotTime = shotRelativeTime;
+  const activeAutomaticShot = !manualPanels && !baseVideoItem?.framing_window && !baseVideoItem?.crop && !(baseVideoItem as any)?.tracker?.enabled && (primaryLayoutMode === 'track' || Boolean(activePlanShot?.split))
+    ? effectiveShotComposition.find(s=>autoShotTime>=s.start&&autoShotTime<s.end) : undefined;
+  const automaticLayoutLabelBase = automaticPlanReviewRequired?'Auto Fit · Review':!baseVideoItem?.crop&&!activePanels&&missingAutomaticCamera ? 'Auto Fit · Review' : activeAutomaticShot && videoDims
+    ? automaticMultiPanels ? `Auto ${PANEL_LABELS[automaticMultiPanels.layout]}` : activeAutomaticShot.split ? 'Auto Split' : Math.abs(activeAutomaticShot.windowW*videoDims.w/(activeAutomaticShot.windowH!*videoDims.h)-9/16)<.01 ? 'Auto Fill' : 'Auto Fit'
+    : undefined;
+  const automaticLayoutLabel = automaticLayoutLabelBase && activeAutomaticShot?.contextStatus?.startsWith('unresolved') && !automaticLayoutLabelBase.includes('Review')
+    ? `${automaticLayoutLabelBase} · Review` : automaticLayoutLabelBase;
+
+  // Tracking-floor fallback (mirrors the export paths): a weak dominant track
+  // with no group frame degrades to blurred layout at 9:16 or under 'auto',
+  // and to center cover crop for non-9:16 'genre_recommendation' / 'user'.
+  const { useBlurredFallback: lowConfidenceFallback, useAuto43Band: lowConfidenceAuto43Band } =
+    resolveLowConfidencePreviewFallback({
+      isUsingRenderedPreview,
+      lowConfidenceTrack: Boolean(lowConfidenceTrack),
+      hasManualCrop: Boolean(baseVideoItem?.crop),
+      hasGroupFitView: Boolean(groupFitView),
+      primaryLayoutMode,
+      primaryVideoCropMode,
+      aspectRatio: project.canvas.aspect_ratio,
+      layoutModeSource: (baseVideoItem as any)?.crop_config?.layout_mode_source,
+    });
+
   // Synchronize HTML video time with playhead smoothly
   useEffect(() => {
     const v = videoRef.current;
     if (!v) return;
-    if (Math.abs(v.currentTime - targetVideoTime) > 0.15) {
-      v.currentTime = targetVideoTime;
+    // Paused automatic-clock items: targetVideoTime already carries the export's
+    // output-frame mapping (automaticShotPreviewTime). A 0.15 s tolerance would leave
+    // the decoded frame on the earlier source frame while the layout has switched.
+    // Safe with a tight tolerance only because presentSeek echoes no longer write the playhead.
+    const auto = usesAutomaticSourceClock(baseVideoItem as any, automaticSourceClockCandidate) && !isPlaying;
+    if (v.paused && Math.abs(v.currentTime - targetVideoTime) > (auto ? 0.004 : 0.15)) {
+      presentSeek(v, targetVideoTime, presentationClock);
     }
-  }, [targetVideoTime, videoRef]);
+  }, [targetVideoTime, videoRef, baseVideoItem, automaticSourceClockCandidate, isPlaying, presentationClock]);
 
-  // Mirror play/pause onto the auxiliary videos (split bottom half, blur
-  // backdrop): only the main element is driven by useEditorPlayback, and a
-  // never-played aux video freezes until the >0.3s drift corrector teleports
-  // it, which reads as a ~2fps slide show in split layout.
+  // All auxiliary views display the primary decoder's frame. Separate media
+  // elements required repeated seeking and drifted on long-GOP sources.
   useEffect(() => {
-    for (const ref of [splitBottomRef, backdropVideoRef]) {
-      const v = ref.current;
-      if (!v) continue;
-      if (isPlaying && v.paused) v.play().catch(() => {});
-      else if (!isPlaying && !v.paused) v.pause();
-    }
-  }, [isPlaying]);
+    const primary=videoRef.current;if(!primary)return;
+    return mirrorDecodedFrames(primary,()=>[splitBottomRef.current,backdropVideoRef.current]);
+  }, [videoRef,activeVideoSrc,primaryLayoutMode,Boolean(groupFitView),lowConfidenceFallback]);
 
   // Handle direct item manipulation dragging
   useEffect(() => {
@@ -679,13 +922,15 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
     };
 
     if (isTransformDragging) {
-      window.addEventListener('mousemove', handleMouseMove);
-      window.addEventListener('mouseup', handleMouseUp);
+      window.addEventListener('pointermove', handleMouseMove);
+      window.addEventListener('pointerup', handleMouseUp);
+      window.addEventListener('pointercancel', handleMouseUp);
       window.addEventListener('blur', handleMouseUp);
     }
     return () => {
-      window.removeEventListener('mousemove', handleMouseMove);
-      window.removeEventListener('mouseup', handleMouseUp);
+      window.removeEventListener('pointermove', handleMouseMove);
+      window.removeEventListener('pointerup', handleMouseUp);
+      window.removeEventListener('pointercancel', handleMouseUp);
       window.removeEventListener('blur', handleMouseUp);
     };
   }, [isTransformDragging, dragStartPos, initialTransform, selectedItem, transformDragMode, onUpdateItemTransform, onCommitProject]);
@@ -851,10 +1096,35 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
     );
   };
 
+  // A no-movement pointer release on the caption is a selection tap. Touch needs
+  // this because pointer capture suppresses the synthesized click; on mouse it
+  // just repeats what the click does. Cancels and releases that land on an inner
+  // control (like Turn off captions) are not selection taps.
+  const selectCaptionOnTap = (e: React.PointerEvent) => {
+    if (e.type === 'pointercancel') return;
+    if ((e.target as HTMLElement).closest('button')) return;
+    if (!captionItem) return;
+    if (e.pointerType === 'touch') {
+      // The trailing click of this gesture may be retargeted to the backdrop or
+      // video; let only that click through without deselecting. The flag lives
+      // until the next pointerdown anywhere: a gesture's trailing click always
+      // lands before the next gesture starts, so an unrelated quick tap can
+      // never have its own click swallowed.
+      suppressClickAfterCaptionTapRef.current = true;
+    }
+    onSelectItem(captionItem.id);
+  };
+
   const handleCaptionPointerUp = (e: React.PointerEvent) => {
+    if (!isDraggingCaption) {
+      selectCaptionOnTap(e);
+      return;
+    }
     if (isDraggingCaption) {
+      let captionMoved = false;
       if (preTransformProjectRef.current) {
         const hasChanged = JSON.stringify(preTransformProjectRef.current.tracks) !== JSON.stringify(projectRef.current.tracks);
+        captionMoved = hasChanged;
         if (hasChanged && onCommitProject) {
           onCommitProject(preTransformProjectRef.current);
         }
@@ -868,6 +1138,7 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
       try {
         (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
       } catch {}
+      if (!captionMoved) selectCaptionOnTap(e);
     }
   };
 
@@ -919,7 +1190,6 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
   // Quick alignment / reset handlers with scope support
   const handleResetPosition = (target: 'top' | 'center' | 'safe' | 'reset') => {
     if (!onUpdateCaptionPosition || !captionItem) return;
-    const preProject = JSON.parse(JSON.stringify(projectRef.current));
     let nextX = 0.5;
     let nextY = 0.667;
     if (target === 'top') {
@@ -945,9 +1215,6 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
     }
 
     onUpdateCaptionPosition(payload, { recordHistory: true, markAsDirty: true });
-    if (onCommitProject) {
-      onCommitProject(preProject);
-    }
   };
 
   // Keyboard accessibility for fine arrow key nudging (0.005, 0.025 with Shift)
@@ -980,7 +1247,6 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
         if (e.key === 'ArrowLeft') nextX = Math.max(0.08, nextX - step);
         if (e.key === 'ArrowRight') nextX = Math.min(0.92, nextX + step);
 
-        const preProject = JSON.parse(JSON.stringify(projectRef.current));
         onUpdateCaptionPosition(
           {
             x: Number(nextX.toFixed(3)),
@@ -989,9 +1255,6 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
           },
           { recordHistory: true, markAsDirty: true }
         );
-        if (onCommitProject) {
-          onCommitProject(preProject);
-        }
       }
     };
 
@@ -1008,6 +1271,67 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
   ]);
 
   const canvasDims = getAspectRatioDimensions();
+  // Short-height landscape phones: allow the canvas to shrink below the desktop floor so it always
+  // fits the stage instead of overflowing behind the framing bar, dock or timeline.
+  const isShortLandscape = typeof window !== 'undefined' && window.matchMedia('(max-height: 600px) and (max-width: 1023.9px)').matches;
+  // Background panel spacing/radius: mirrors buildBackdropFitChain (inset box, rounded corners) in export.
+  const backdropInset = (() => {
+    if (lowConfidenceAuto43Band && primaryLayoutMode !== 'split') {
+      const w = parseFloat(canvasDims.width);
+      const h = parseFloat(canvasDims.height);
+      const bw = Math.max(2, w);
+      const bh = Math.min(bw / FIT_BAND_ASPECT, Math.max(2, h));
+      const placeY = automaticFitFocusY(project.canvas.aspect_ratio);
+      return {
+        position: 'absolute' as const,
+        left: (w - bw) / 2,
+        top: (h - bh) * placeY,
+        width: bw,
+        height: bh,
+        overflow: 'hidden' as const,
+        objectFit: 'cover' as const,
+      };
+    }
+    const mode = primaryVideoCropMode;
+    // Fit band: 4:3 cover-cropped band, full canvas width (inset by spacing), centred; mirrors the band crop in buildBackdropFitChain.
+    if ((mode === 'fit' || mode === 'blur') && primaryLayoutMode !== 'split' && fitBandApplies(project.canvas.aspect_ratio) && effectiveFitBand(project.canvas, baseVideoItem as any) === '4:3') {
+      const w = parseFloat(canvasDims.width);
+      const h = parseFloat(canvasDims.height);
+      const exportW = project.canvas.aspect_ratio === '16:9' ? 1920 : 1080;
+      const space = (w * (Number(project.canvas.background_spacing) || 0)) / 100;
+      const bw = Math.max(2, w - 2 * space);
+      const bh = Math.min(bw / FIT_BAND_ASPECT, Math.max(2, h - 2 * space));
+      return {
+        position: 'absolute' as const,
+        left: (w - bw) / 2, top: (h - bh) / 2, width: bw, height: bh,
+        borderRadius: (Number(project.canvas.background_corner_radius) || 0) * (w / exportW),
+        overflow: 'hidden' as const,
+        objectFit: 'cover' as const,
+      };
+    }
+    const sp = Number(project.canvas.background_spacing) || 0;
+    const rad = Number(project.canvas.background_corner_radius) || 0;
+    if ((mode !== 'fit' && mode !== 'blur') || (sp <= 0 && rad <= 0) || primaryLayoutMode === 'split') return null;
+    const w = parseFloat(canvasDims.width);
+    const h = parseFloat(canvasDims.height);
+    const exportW = project.canvas.aspect_ratio === '16:9' ? 1920 : 1080;
+    const space = (w * sp) / 100;
+    const boxW = Math.max(2, w - 2 * space);
+    const boxH = Math.max(2, h - 2 * space);
+    // Size the element to the contained frame (not the whole inset box) so the rounded
+    // corners hug the visible video, matching buildBackdropFitChain.
+    const vw = videoDims && videoDims.w > 0 ? videoDims.w : 16;
+    const vh = videoDims && videoDims.h > 0 ? videoDims.h : 9;
+    const k = Math.min(boxW / vw, boxH / vh);
+    const fw = vw * k;
+    const fh = vh * k;
+    return {
+      position: 'absolute' as const,
+      left: (w - fw) / 2, top: (h - fh) / 2, width: fw, height: fh,
+      borderRadius: rad * (w / exportW),
+      overflow: 'hidden' as const,
+    };
+  })();
 
   // Fit the fixed design-resolution canvas into the available stage via a uniform scale, so the
   // video grows to fill reclaimed space (e.g. when the inspector collapses) while every child —
@@ -1015,26 +1339,55 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
   const baseW = parseFloat(canvasDims.width);
   const baseH = parseFloat(canvasDims.height);
   const fitScale = availSize
-    ? computeCanvasFitScale({ baseW, baseH, availW: availSize.w, availH: availSize.h })
+    ? computeCanvasFitScale({ baseW, baseH, availW: availSize.w, availH: availSize.h, ...(isShortLandscape ? { min: 0.03, pad: 8 } : {}) })
     : 1;
   fitScaleRef.current = fitScale;
   const fitW = Math.round(baseW * fitScale);
   const fitH = Math.round(baseH * fitScale);
 
+  const [inlineCropOpen,setInlineCropOpen]=useState(false);
+  useEffect(()=>setInlineCropOpen(false),[baseVideoItem?.id,baseVideoItem?.source_path,playhead]);
+  const placementEnabled = Boolean(viewMode==='edit' && baseVideoItem && !videoCropLocked && videoDims && onUpdateItemPlacement && Boolean(baseVideoItem.source_path&&baseVideoItem.source_asset_id) && placementSupported(baseVideoItem,project.canvas) && !activePanels && !groupFitView && primaryLayoutMode!=='split');
+  const materialized = placementEnabled && videoDims && baseVideoItem ? materializeFit(baseVideoItem,project.canvas,videoDims.w,videoDims.h,baseW,baseH) : null;
+  const picturePlacement = baseVideoItem?.manual_placement ?? materialized?.destination ?? null;
+  const pictureSource = baseVideoItem?.manual_source_crop ?? materialized?.source ?? null;
+  const pictureBox = picturePlacement ? placementPixels(picturePlacement,baseW,baseH) : null;
+  const beginPlacement = (e:React.PointerEvent,corner?:string) => {
+    if(!placementEnabled || !baseVideoItem || !picturePlacement || !onUpdateItemPlacement)return;
+    e.stopPropagation();e.preventDefault();onBeginCrop?.();onSelectItem(baseVideoItem.id);
+    const target=e.currentTarget as HTMLElement;target.setPointerCapture(e.pointerId);
+    const before=JSON.parse(JSON.stringify(projectRef.current));const start={x:e.clientX,y:e.clientY};const initial=picturePlacement;let moved=false;
+    const move=(ev:PointerEvent)=>{const dx=(ev.clientX-start.x)/(baseW*fitScaleRef.current),dy=(ev.clientY-start.y)/(baseH*fitScaleRef.current);if(Math.abs(dx)+Math.abs(dy)<.002&&!moved)return;moved=true;onUpdateItemPlacement(baseVideoItem.id,dragPlacement(initial,dx,dy,corner),{recordHistory:false,markAsDirty:true},pictureSource??undefined);};
+    const end=()=>{target.removeEventListener('pointermove',move);target.removeEventListener('pointerup',end);target.removeEventListener('pointercancel',end);if(moved){suppressClickAfterCropDragRef.current=true;onCommitProject?.(before);}};
+    target.addEventListener('pointermove',move);target.addEventListener('pointerup',end);target.addEventListener('pointercancel',end);
+  };
   return (
     <div
-      ref={stageViewportRef}
       onPointerDown={(e) => {
         // Deselect item/caption when clicking on empty stage backdrop or non-selectable area
         if (!(e.target as HTMLElement).closest('[data-selectable-item]')) {
           onSelectItem(null);
         }
       }}
-      className="flex-1 bg-vc-surface1 flex flex-col items-center p-3 overflow-hidden relative select-none"
+      className="flex-1 min-h-0 bg-vc-surface1 flex flex-col items-center p-3 overflow-hidden relative select-none"
     >
       {/* OPUS-STYLE TOP PREVIEW TOOLBAR */}
-      <div className="w-full shrink-0 flex items-center justify-center gap-3 pb-2 z-30">
-        <div className="flex items-center gap-2 glass-float px-3 py-1 rounded-full text-xs">
+      <div className="w-full shrink-0 flex flex-col items-center justify-center gap-1 pb-2 z-30 max-md:pr-9 short:pr-9">
+        <div className="md:hidden w-full flex items-center justify-between gap-2 glass-float px-2 py-1 rounded-xl text-xs" data-testid="mobile-framing-summary">
+          <span className="truncate min-w-0 text-neutral-300">{project.canvas.aspect_ratio || '9:16'} · {(automaticLayoutLabel ? automaticLayoutLabel+(!automaticLayoutLabel.includes('Review')&&activeAutomaticShot?.contextStatus?.startsWith('unresolved')?' · Review':'') : undefined) || (baseVideoItem?.framing_window ? 'Context window' : activePanels ? PANEL_LABELS[activePanels.layout] : primaryLayoutMode === 'split' ? 'Split' : primaryVideoCropMode === 'fit' ? 'Fit' : primaryVideoCropMode === 'blur' ? 'Blur' : 'Fill')}</span>
+          <button
+            type="button"
+            data-testid="mobile-framing-toggle"
+            aria-expanded={mobileFramingToolsOpen}
+            aria-label={mobileFramingToolsOpen ? 'Close framing tools' : 'Open framing tools'}
+            onClick={(e) => { e.stopPropagation(); setLayoutAnchor(null); setMobileFramingToolsOpen(open => !open); }}
+            className="shrink-0 min-h-[40px] rounded-lg px-2.5 bg-white/10 text-white font-medium"
+          >{mobileFramingToolsOpen ? 'Done' : 'Framing tools'}</button>
+        </div>
+        <div data-testid="preview-framing-tools" className={`vc-framing-tools ${mobileFramingToolsOpen ? 'flex' : 'hidden'} md:flex relative flex-wrap items-center justify-center gap-x-2 gap-y-1 max-w-full glass-float px-3 py-1 rounded-2xl text-xs whitespace-nowrap`}>
+          {shotComposition?.some(s=>s.contextStatus?.startsWith('unresolved')) && (
+            <span data-testid="automatic-context-review" className="text-amber-300" title={activeAutomaticShot?.uncertainty || "Automatic 4:3 Fit crops side pixels. Some scenes need a side-content review before sharing."}>Review side context</span>
+          )}
           {/* 1. Aspect Ratio Pill */}
           {onChangeAspectRatio && (
             <button
@@ -1056,24 +1409,151 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
 
           <div className="w-px h-3.5 bg-white/[0.1]" />
 
+          {onSetAutomaticFraming && baseVideoItem && Boolean((baseVideoItem as any).crop_config?.layout_mode_source==='auto'||shotComposition?.length || smartReframe?.keyframes?.length || groupReframe?.keyframes?.length) && (
+            <div className="flex items-center gap-1 flex-wrap whitespace-normal" data-testid="auto-reframe-controls">
+              <button type="button" data-testid="auto-reframe-toggle" aria-pressed={baseVideoItem.automatic_framing?.enabled !== false}
+                className="px-2 py-1 rounded-lg hover:bg-white/10 text-neutral-200"
+                title="This video item: hold automatic movement at the current position. Each detected shot keeps its layout. Manual edits stay unchanged."
+                onClick={()=>onSetAutomaticFraming(baseVideoItem.id,baseVideoItem.automatic_framing?.enabled===false,targetVideoTime)}>
+                Auto Reframe: {baseVideoItem.automatic_framing?.enabled===false?'OFF':'ON'}
+              </button>
+              <span className="text-[9px] text-neutral-500">This video item{baseVideoItem.crop || manualPanels || baseVideoItem.tracker?.enabled || baseVideoItem.framing_window || (baseVideoItem as any).crop_config?.layout_mode_source==='user' ? ' · Manual framing takes priority' : ''}</span>
+              <button type="button" data-testid="auto-reframe-all" className="px-2 py-1 rounded hover:bg-white/10 text-[10px] text-neutral-400"
+                title="Apply this Auto Reframe setting to all video scenes. Manual edits stay unchanged."
+                onClick={()=>onSetAutomaticFraming(null,baseVideoItem.automatic_framing?.enabled!==false,targetVideoTime)}>Apply to whole clip</button>
+            </div>
+          )}
+          {onSetAutoCandidate && <button type="button" data-testid="auto-layout-candidate-toggle" aria-pressed={autoCandidateMixed?'mixed':Boolean(autoCandidateEnabled)} onClick={()=>onSetAutoCandidate(!autoCandidateEnabled)}
+            className="px-2 py-1 rounded-lg text-amber-200 hover:bg-white/10"
+            title="Apply review candidate to editable video items in this clip. Mixed means some items remain OFF; locked items are unchanged. Tries measured head/shoulder Split and body-only framing. Manual edits and locked items keep priority. Text protection requires available analysis evidence; review before sharing.">
+            Auto candidate: {autoCandidateMixed?'MIXED · review':autoCandidateEnabled?'ON · review':'OFF'}
+          </button>}
+          {onSetAutoCandidate && baseVideoItem && <span data-testid="active-auto-candidate-state" className="text-[10px] text-neutral-400">This item: candidate {(baseVideoItem as any).crop_config?.automaticLayoutCandidate==='review-v1'?'ON':'OFF'}{baseVideoItem.locked?' · locked':''}</span>}
+          {automaticLayoutLabel?.includes('Fit') && <span data-testid="automatic-fit-aspect" className="text-[10px] text-amber-300" title="Actual sharp-view aspect. A full-source context fallback is not 4:3. Side content outside a crop remains unverified; review before sharing.">{automaticPlanReviewRequired?'Full-source Fit · Review':activeAutomaticShot?.presentationProtection?.preserveWindow&&videoDims&&Math.abs(activeAutomaticShot.windowW*videoDims.w/(activeAutomaticShot.windowH*videoDims.h)-4/3)>.02?'Full-source Fit · context conflict':'4:3 Fit · check sides'}</span>}
           {/* 2. Layout: Fill / Fit / Blur - one toggle cycling the three fill modes */}
           {onUpdateCropMode && (
+            <>
             <button
               type="button"
+              ref={layoutBtnRef}
+              data-testid="toolbar-layout"
               onClick={(e) => {
                 e.stopPropagation();
+                if (onPickSceneLayout && baseVideoItem) { setLayoutAnchor(layoutAnchor ? null : layoutBtnRef.current!.getBoundingClientRect()); return; }
                 const nextMode = primaryVideoCropMode === 'fill' ? 'fit' : primaryVideoCropMode === 'fit' ? 'blur' : 'center';
                 onUpdateCropMode(nextMode);
               }}
               className="flex items-center gap-1.5 px-2 py-0.5 rounded-lg hover:bg-white/[0.08] text-neutral-300 hover:text-white transition font-medium"
-              title="Layout Mode (Click to cycle Fill / Fit / Blur background)"
+              title="Choose Auto analysis or a fixed layout for this video item"
             >
               <Maximize2 className="w-3.5 h-3.5" />
-              <span>Layout: {primaryLayoutMode === 'split' ? 'Split' : primaryVideoCropMode === 'fit' ? 'Fit' : primaryVideoCropMode === 'blur' ? 'Blur' : 'Fill'}</span>
+              <span>{automaticLayoutLabel ? baseVideoItem?.automatic_framing?.enabled===false ? 'Held layout: ' : 'Layout Auto: ' : 'Layout: '}{automaticLayoutLabel ? automaticLayoutLabel.replace('Auto ', '') : baseVideoItem?.framing_window ? 'Context window' : activePanels ? PANEL_LABELS[activePanels.layout] : primaryLayoutMode === 'split' ? 'Split' : primaryLayoutMode === 'blur' ? 'Blur' : primaryLayoutMode === 'screencast' ? 'Screencast' : (primaryVideoCropMode === 'fit' || (primaryVideoCropMode === 'blur' && (baseVideoItem as any)?.crop?.choice === 'fit')) ? 'Fit' : primaryVideoCropMode === 'blur' ? 'Blur' : 'Fill'}</span>
             </button>
+            {layoutAnchor && onPickSceneLayout && baseVideoItem && (
+              <SceneLayoutMenu autoAvailable scopeTitle={shotComposition?.length ? "Layout for this scene only" : "Layout for this video item"} onPickWholeClip={onPickWholeClipLayout} anchor={layoutAnchor} current={activeAutomaticShot ? 'auto' : readItemLayout(baseVideoItem)} onPick={(l) => onPickSceneLayout(baseVideoItem.id, l)} onClose={() => setLayoutAnchor(null)} />
+            )}
+            </>
           )}
 
           <div className="w-px h-3.5 bg-white/[0.1]" />
+
+          {onUpdateCropMode && onUpdateCanvas && (
+            <>
+              <BackgroundControl
+                project={project}
+                sceneItem={baseVideoItem}
+                cropMode={primaryVideoCropMode === 'blur' ? 'blur' : primaryVideoCropMode === 'fit' ? 'fit' : 'fill'}
+                onSetCropMode={onUpdateCropMode}
+                onUpdateCanvas={onUpdateCanvas}
+              />
+              <div className="w-px h-3.5 bg-white/[0.1]" />
+            </>
+          )}
+
+          {onUpdateItemPanels && !activePanels && primaryLayoutMode === 'split' && baseVideoItem && (
+            <button type="button" disabled={videoCropLocked}
+              className="px-2 py-0.5 rounded-lg hover:bg-white/10 disabled:opacity-40"
+              title="Switch this scene to independent Split crop boxes. Review both views before export."
+              onClick={() => {
+                if (videoCropLocked) return;
+                onUpdateItemPanels(baseVideoItem.id, {layout:'split2',slots:[
+                  {focusX:splitAnchors.speaker1X,focusY:.5,scale:1},
+                  {focusX:splitAnchors.speaker2X,focusY:.5,scale:1},
+                ]}, {recordHistory:true,markAsDirty:true});
+              }}>Edit Split views</button>
+          )}
+          {onUpdateItemPanels && (manualPanels || automaticPanelEditRange) && activePanels && videoDims && videoDims.w > 0 && baseVideoItem && (
+            <>
+              {panelTargetRects(activePanels).map((r, i) => {
+                const cw = parseFloat(canvasDims.width), ch = parseFloat(canvasDims.height);
+                const physicalTarget=geometryOutputSize?panelPixelRects(activePanels.layout,geometryOutputSize.width,geometryOutputSize.height,activePanels.topFraction)[i]:undefined;
+                return (
+                  <CropBoxControl
+                    key={`${baseVideoItem.id}-${activePanels.layout}-${i}`}
+                    editContextKey={JSON.stringify({clipId,item:baseVideoItem,panels:activePanels,range:automaticPanelEditRange,canvas:project.canvas,output:geometryOutputSize,playhead})}
+                    allowRegionFit
+                    isPlaying={Boolean(isPlaying)}
+                    timelineTime={playhead}
+                    inlineTarget={stageViewportRef.current}
+                    label={['watch_party','streaming'].includes(activePanels.layout) ? `${i===0?'Facecam (top)':'Stream / Display (bottom)'}${activePanels.slots[i].set ? '' : ' - set view'}` : activePanels.slots[i].set ? `Panel ${i + 1}` : `Panel ${i + 1} (set view)`}
+                    videoSrc={cleanSourceUrl || activeVideoSrc || null}
+                    sourceTime={targetVideoTime}
+                    srcW={videoDims.w}
+                    srcH={videoDims.h}
+                    canvasAspect={physicalTarget?physicalTarget.w/physicalTarget.h:(r.w * cw) / (r.h * ch)}
+                    current={activePanels.slots[i]}
+                    notice={automaticPanelEditRange ? "Apply makes this scene manual; Cancel keeps Auto. Fill replaces the chosen source region. Fit keeps or resizes it." : activePanels.slots[i].sourceRect ? "This view uses a chosen source region. Fill replaces it with a full-source crop. Fit lets you keep or resize the region." : undefined}
+                    enabled={!videoCropLocked}
+                    disabledReason="Unlock this scene or track to change its panel crop."
+                    onOpen={() => { setMobileFramingToolsOpen(false); return onBeginCrop?.(); }}
+                    onApply={(c) => {
+                      if (videoCropLocked) return;
+                      const slots = activePanels.slots.map((s: import('../../../server/src/shared/panelLayouts.js').PanelSlot, j: number) => (j === i ? { ...c, set: true } : s));
+                      onUpdateItemPanels(baseVideoItem.id, { ...activePanels, slots }, { recordHistory: true, markAsDirty: true }, automaticPanelEditRange);
+                    }}
+                  />
+                );
+              })}
+              <div className="w-px h-3.5 bg-white/[0.1]" />
+            </>
+          )}
+          {onUpdateItemCrop && videoDims && videoDims.w > 0 && activeVideoItems[0] && !activePanels && (
+            <>
+              <CropBoxControl
+                key={activeVideoItems[0].id}
+                isPlaying={Boolean(isPlaying)}
+                timelineTime={playhead}
+                editContextKey={JSON.stringify({clipId,item:activeVideoItems[0],canvas:project.canvas,output:geometryOutputSize,playhead})}
+                inlineTarget={stageViewportRef.current}
+                onOpen={() => { setMobileFramingToolsOpen(false); return onBeginCrop?.(); }}
+                disabledReason={videoCropLocked ? "Unlock this scene or track to change its crop." : undefined}
+                notice={activeVideoItems[0].framing_window ? "Applying a manual crop replaces this scene's context window. Cancel keeps it unchanged." : undefined}
+                videoSrc={cleanSourceUrl || activeVideoSrc || null}
+                sourceTime={targetVideoTime}
+                srcW={videoDims.w}
+                srcH={videoDims.h}
+                canvasAspect={(parseFloat(canvasDims.width) || 360) / (parseFloat(canvasDims.height) || 640)}
+                current={{ focusX: activeVideoItems[0].crop?.focusX ?? 0.5, focusY: activeVideoItems[0].crop?.focusY ?? 0.5, scale: activeVideoItems[0].crop?.scale ?? 1 }}
+                enabled={!videoCropLocked && primaryVideoCropMode === 'fill' && primaryLayoutMode !== 'split'}
+                onApply={(c) => onUpdateItemCrop(activeVideoItems[0].id, { mode: 'custom', ...c }, { recordHistory: true, markAsDirty: true })}
+              />
+              <div className="w-px h-3.5 bg-white/[0.1]" />
+            </>
+          )}
+
+          {clipId && onSetTracker && (
+            <>
+              <TrackerControl
+                clipId={clipId}
+                project={project}
+                videoSrc={cleanSourceUrl || activeVideoSrc || null}
+                sourceTime={targetVideoTime}
+                activeItemId={(activeVideoItems[0] as any)?.id ?? null}
+                onSetTracker={onSetTracker}
+              />
+              <div className="w-px h-3.5 bg-white/[0.1]" />
+            </>
+          )}
 
           {/* 3. Platform Safe Zones */}
           {onToggleSafeGuides && (
@@ -1098,13 +1578,17 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
       </div>
 
       {/* Main Canvas Viewport container (centered in remaining space) */}
-      <div className="flex-1 flex items-center justify-center w-full min-h-0 relative">
+      <div ref={stageViewportRef} className="flex-1 flex items-center justify-center w-full min-h-0 relative">
         <div
           style={{ width: fitW, height: fitH }}
           className="relative shadow-2xl rounded-xl border border-neutral-800/80 overflow-hidden"
         >
         <div
           ref={canvasContainerRef}
+          data-testid="preview-layout-canvas"
+          data-automatic-shot-start={activeAutomaticShot?.start}
+          data-automatic-shot-kind={activeAutomaticShot?.kind}
+          onContextMenu={e=>{if(!onPickSceneLayout||!baseVideoItem||baseVideoItem.locked)return;e.preventDefault();e.stopPropagation();setLayoutAnchor(new DOMRect(e.clientX,e.clientY,1,1));}}
           style={{
             width: canvasDims.width,
             height: canvasDims.height,
@@ -1113,27 +1597,23 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
             transform: `scale(${fitScale})`,
             transformOrigin: 'top left',
           }}
-          onClick={() => onSelectItem(null)}
+          onClick={() => { if(suppressClickAfterCropDragRef.current){suppressClickAfterCropDragRef.current=false;return;} if (suppressClickAfterCaptionTapRef.current) { suppressClickAfterCaptionTapRef.current = false; return; } onSelectItem(null); }}
           className="relative overflow-hidden flex items-center justify-center"
         >
+          <svg aria-hidden style={{position:'absolute',width:0,height:0,pointerEvents:'none'}}>
+            <defs><filter id={backdropColorFilterId} colorInterpolationFilters="sRGB">
+              <feColorMatrix type="matrix" values={PREVIEW_BACKDROP_COLOR_MATRIX}/>
+            </filter></defs>
+          </svg>
           {/* HTML5 VIDEO BASE STREAM */}
-          {primaryVideoCropMode === 'blur' && activeVideoSrc ? (
-            <video
+          {(primaryVideoCropMode === 'blur' || primaryLayoutMode === 'blur' || Boolean(groupFitView) || lowConfidenceFallback) && activeVideoSrc ? (
+            <canvas
               ref={backdropVideoRef}
-              src={activeVideoSrc}
-              muted
-              playsInline
               aria-hidden
               className="absolute inset-0 w-full h-full object-cover pointer-events-none"
               style={{
-                // Tuned against the export chain (boxblur=25:5, eq=brightness=-0.15:contrast=0.95):
-                // CSS brightness is multiplicative while ffmpeg's is subtractive, so a lower
-                // brightness plus a mild contrast lift approximates the export's dark-but-
-                // structured band. Quantified on the fixture: band mean luminance within ~15%
-                // of the export render; the band stays flatter (CSS blur flattens more at
-                // preview scale) - accepted difference, not exact identity.
-                filter: 'blur(40px) brightness(0.55) contrast(1.1)',
-                transform: 'scale(1.15)',
+                // Design-scale blur and additive color approximation. Export stays authoritative.
+                filter: `blur(${previewBackdropBlurPx(parseFloat(canvasDims.width))}px) url(#${backdropColorFilterId})`,
               }}
             />
           ) : null}
@@ -1142,10 +1622,11 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
               ref={videoRef}
               src={activeVideoSrc}
               playsInline
+              disableRemotePlayback
               muted={project.tracks.some((t) => t.type === 'VIDEO' && t.muted)}
               onLoadedMetadata={() => {
                 if (videoRef.current) {
-                  videoRef.current.currentTime = targetVideoTime;
+                  presentSeek(videoRef.current, targetVideoTime, presentationClock);
                   if (videoRef.current.videoWidth > 0 && videoRef.current.videoHeight > 0) {
                     setVideoDims({ w: videoRef.current.videoWidth, h: videoRef.current.videoHeight });
                   }
@@ -1155,51 +1636,47 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
                 // Double-click resets the crop reframe (edit mode only).
                 if (viewMode !== 'edit' || !onUpdateItemCrop) return;
                 const item = activeVideoItems[0];
-                if (!item || !item.crop) return;
+                if (!item || !item.crop || videoCropLocked || item.manual_placement) return;
                 e.stopPropagation();
                 onUpdateItemCrop(item.id, { mode: item.crop.mode ?? ((item as any).crop_mode === 'fit' ? 'fit' : 'custom'), focusX: 0.5, focusY: 0.5, scale: 1 });
               }}
-              onMouseDown={(e) => {
-                // Drag the base video to pan its crop focus (edit mode only).
-                if (viewMode !== 'edit' || !onUpdateItemCrop) return;
-                const item = activeVideoItems[0];
-                if (!item) return;
-                preCropProjectRef.current = JSON.parse(JSON.stringify(projectRef.current));
-                setCropDrag({
-                  itemId: item.id,
-                  startX: e.clientX,
-                  startY: e.clientY,
-                  startFocusX: item.crop?.focusX ?? 0.5,
-                  startFocusY: item.crop?.focusY ?? 0.5,
-                  moved: false,
-                });
-              }}
-              onClick={(e) => {
-                e.stopPropagation();
-                if (suppressClickAfterCropDragRef.current) {
-                  suppressClickAfterCropDragRef.current = false;
-                  return;
-                }
-                if (selectedItemId) {
-                  onSelectItem(null);
-                  return;
-                }
-                onTogglePlay();
-              }}
+              data-selectable-item="video"
+              onPointerDown={(e)=>{if(placementEnabled)beginPlacement(e);}}
+              onClick={(e)=>{e.stopPropagation();if(viewMode==='edit'&&baseVideoItem){onSelectItem(baseVideoItem.id);return;}onTogglePlay();}}
               className={
                 primaryLayoutMode === 'split'
-                  ? 'w-full h-1/2 absolute top-0 left-0 cursor-pointer select-none'
-                  : 'w-full h-full cursor-pointer select-none'
+                  ? splitView1
+                    ? 'absolute top-0 left-0 cursor-pointer select-none'
+                    : 'w-full h-1/2 absolute top-0 left-0 cursor-pointer select-none'
+                  : groupFitView
+                    ? 'absolute cursor-pointer select-none'
+                    : 'w-full h-full cursor-pointer select-none'
               }
             style={{
               filter: cssColorFilters(activeVideoItems[0]),
-              // Fit/Blur = letterbox (matches export's buildFitFilter pad / blur fill); Fill = cover-crop
-              objectFit: primaryVideoCropMode === 'fit' || primaryVideoCropMode === 'blur' ? 'contain' : 'cover',
+              // Explicit px sizing mirrors the export's crop window; Tailwind
+              // preflight caps video at max-width:100%, which would silently
+              // shrink the oversized element back into the panel, so unset it.
+              ...(backdropInset ?? {}),
+              ...(activePanels ? { opacity: 0 } : {}),
+              ...(groupFitView
+                ? { left: groupFitView.left, top: groupFitView.top, width: groupFitView.width, height: groupFitView.height, clipPath: groupFitView.clipPath, maxWidth: 'none' }
+                : {}),
+              ...(primaryLayoutMode === 'split' && splitView1
+                ? { left: splitView1.left, top: splitView1.top, width: splitView1.width, height: splitView1.height, clipPath: splitView1.clipPath, maxWidth: 'none' }
+                : {}),
+              // Fit/Blur = letterbox (matches export's buildFitFilter pad / blur fill); Fill = cover-crop;
+              // group fit sizes the element exactly, so cover introduces no extra crop
+              objectFit: backdropInset && (backdropInset as any).objectFit === 'cover' ? 'cover' : primaryVideoCropMode === 'fit' || primaryVideoCropMode === 'blur' || primaryLayoutMode === 'blur' || lowConfidenceFallback ? 'contain' : 'cover',
               objectPosition:
                 primaryLayoutMode === 'split'
-                  ? `${splitObjectPositionX(splitAnchors.speaker1X)} 50%`
-                  : smartPanPosition ||
-                    `${((activeVideoItems[0]?.crop?.focusX ?? 0.5) * 100).toFixed(2)}% ${((activeVideoItems[0]?.crop?.focusY ?? 0.5) * 100).toFixed(2)}%`,
+                  ? splitView1
+                    ? '0% 0%'
+                    : `${splitObjectPositionX(splitAnchors.speaker1X)} 50%`
+                  : groupFitView
+                    ? '0% 0%'
+                    : smartPanPosition ||
+                      `${((activeVideoItems[0]?.crop?.focusX ?? 0.5) * 100).toFixed(2)}% ${((activeVideoItems[0]?.crop?.focusY ?? 0.5) * 100).toFixed(2)}%`,
               transform: activeVideoItems[0]
                 ? `translate(${interpolateKeyframes(
                     activeVideoItems[0].keyframes,
@@ -1223,6 +1700,7 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
                     activeVideoItems[0].transform?.rotation || 0
                   )}deg)`
                 : undefined,
+              ...(baseVideoItem?.manual_placement && pictureBox && pictureSource ? sourcePreviewStyle(pictureSource,pictureBox) : {}),
               // Crop zoom magnifies around the crop focus, matching the
               // single-pass crop window the export filter computes.
               transformOrigin: `${((activeVideoItems[0]?.crop?.focusX ?? 0.5) * 100).toFixed(2)}% ${((activeVideoItems[0]?.crop?.focusY ?? 0.5) * 100).toFixed(2)}%`,
@@ -1245,19 +1723,28 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
 
         {/* SPLIT LAYOUT: bottom speaker half (mirrors export's buildSplitPodcastFilter
             vstack: top = speaker1, bottom = speaker2). Synced to the main video
-            via splitBottomRef in targetVideoTime; same look chain + transform. */}
+            via the primary media clock; same look chain + transform. */}
         {primaryLayoutMode === 'split' && activeVideoSrc ? (
-          <video
+          <canvas
             ref={splitBottomRef}
-            src={activeVideoSrc}
-            playsInline
-            muted
             aria-hidden
-            className="w-full h-1/2 absolute bottom-0 left-0 pointer-events-none select-none"
+            className={splitView2 ? 'absolute left-0 pointer-events-none select-none' : 'w-full h-1/2 absolute bottom-0 left-0 pointer-events-none select-none'}
             style={{
               filter: cssColorFilters(activeVideoItems[0]),
               objectFit: 'cover',
-              objectPosition: `${splitObjectPositionX(splitAnchors.speaker2X)} 50%`,
+              // Panel 2 sits at the canvas's bottom half: base offset panelH
+              // minus the export-mirrored clamped window top.
+              ...(splitView2
+                ? {
+                    left: splitView2.left,
+                    top: `${(splitView2.panelH + parseFloat(splitView2.top)).toFixed(1)}px`,
+                    width: splitView2.width,
+                    height: splitView2.height,
+                    clipPath: splitView2.clipPath,
+                    maxWidth: 'none',
+                  }
+                : {}),
+              objectPosition: splitView2 ? '0% 0%' : `${splitObjectPositionX(splitAnchors.speaker2X)} 50%`,
               transform: activeVideoItems[0]
                 ? `scale(${(interpolateKeyframes(
                     activeVideoItems[0].keyframes,
@@ -1270,6 +1757,55 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
             }}
           />
         ) : null}
+
+        {activePanels && activeVideoSrc && videoDims && videoDims.w > 0 ? (
+          <PanelsPreview
+            outputSize={geometryOutputSize}
+            src={activeVideoSrc}
+            panels={activePanels}
+            canvasW={parseFloat(canvasDims.width)}
+            canvasH={parseFloat(canvasDims.height)}
+            srcW={videoDims.w}
+            srcH={videoDims.h}
+            time={targetVideoTime}
+            playing={Boolean(isPlaying)}
+            filter={cssColorFilters(baseVideoItem)}
+          />
+        ) : null}
+
+        {!isUsingRenderedPreview&&secondaryVideoItems.map(item=><SecondaryVideoPreview key={item.id} item={item} playhead={playhead} isPlaying={Boolean(isPlaying)} onSelect={()=>onSelectItem(item.id)}/>)}
+
+        {/* WATERMARK BADGE: mirrors the export's animated VireoClip badge
+            (slide-in from the right, then gentle opacity breathing) while the
+            preview plays the clean source. Hidden in export review, where the
+            badge is already burned into the rendered file. */}
+        {watermarkRequired && !isUsingRenderedPreview && (() => {
+          // Playhead-driven (not CSS wall-clock) so seek/pause mirror the
+          // export's t-based drawtext expressions exactly: 0.45s ease-out
+          // quadratic slide-in from the right, then 3.2s alpha breathing.
+          const t = Math.max(0, playhead);
+          const ENTRY = 0.45;
+          const inEntry = t < ENTRY;
+          const k = inEntry ? t / ENTRY : 1;
+          const easeOut = 1 - (1 - k) * (1 - k);
+          const opacity = inEntry ? k : Math.max(0, Math.min(1, (2 - t) / 0.5));
+          const markOpacity = Math.max(0, Math.min(1, (t - 1.5) / 0.5));
+          const tx = inEntry ? (1 - easeOut) * 120 : 0;
+          return (<>
+            <img src="/brand/vireoclip-mark.png" alt="" aria-hidden className="absolute top-[2.5%] right-[3%] z-30 pointer-events-none" style={{ width: `${96 / 1080 * 100}%`, opacity: markOpacity }} />
+            <div
+              aria-hidden
+              className="absolute top-[2.5%] right-[3%] z-30 pointer-events-none select-none text-white/90 font-medium [text-shadow:0_2px_2px_rgba(0,0,0,0.6),0_0_1px_rgba(0,0,0,0.35)]"
+              style={{
+                fontSize: 'clamp(11px, 1.6vw, 18px)',
+                opacity,
+                transform: tx > 0.01 ? `translateX(${tx.toFixed(2)}%)` : undefined,
+              }}
+            >
+              VireoClip
+            </div></>
+          );
+        })()}
 
         {/* INTRO / OUTRO TITLE CARD (full-frame colored card with centered text) */}
         {activeTitleCard && (
@@ -1360,7 +1896,8 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
                   <div
                     key={item.id}
                     data-selectable-item="true"
-                    onMouseDown={(e) => {
+                    onClick={(e) => e.stopPropagation()}
+                    onPointerDown={(e) => {
                       e.stopPropagation();
                       onSelectItem(item.id);
                       preTransformProjectRef.current = JSON.parse(JSON.stringify(projectRef.current));
@@ -1370,6 +1907,7 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
                       setInitialTransform({ ...item.transform });
                     }}
                     style={{
+                      touchAction: 'none',
                       fontFamily: t.font_family || 'Inter',
                       fontSize: `${t.font_size || 36}px`,
                       fontWeight:
@@ -1394,6 +1932,8 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
                         ? '6px 12px'
                         : '2px 4px',
                       borderRadius: `${t.background_corner_radius || 0}px`,
+                      // Outline sits behind the fill (as the export's border does) so a dark outline cannot thin the glyphs
+                      paintOrder: 'stroke fill',
                       WebkitTextStroke: t.stroke_width
                         ? `${t.stroke_width}px ${t.stroke_color || '#000000'}`
                         : undefined,
@@ -1416,11 +1956,36 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
                     {/* DIRECT MANIPULATION HANDLES ATTACHED TO SELECTED TEXT */}
                     {isSelected && (
                       <>
+                        {/* Turn-off control for the hook (reversible: hides it, text is kept) */}
+                        {viewMode === 'edit' && onTurnOffHook && t.auto_headline && (
+                          <button
+                            type="button"
+                            aria-label="Turn off hook"
+                            title="Turn off hook (turn it back on in Hook display)"
+                            onClick={(e) => { e.stopPropagation(); onTurnOffHook(item.id); }}
+                            onPointerDown={(e) => { e.stopPropagation(); }}
+                            className={isCoarsePointer
+                              ? "absolute pointer-events-auto flex items-center justify-center bg-transparent"
+                              : "absolute -top-3.5 -right-3.5 w-6 h-6 bg-red-600/95 hover:bg-red-500 text-white rounded-full flex items-center justify-center shadow-lg pointer-events-auto max-md:after:content-[''] max-md:after:absolute max-md:after:-inset-[15px]"}
+                            style={isCoarsePointer ? { width: 44 / fitScale, height: 44 / fitScale, top: -6 / fitScale, right: -6 / fitScale } : undefined}
+                          >
+                            {isCoarsePointer ? (
+                              <span
+                                className="rounded-full bg-red-600/95 text-white flex items-center justify-center shadow-lg"
+                                style={{ width: 26 / fitScale, height: 26 / fitScale }}
+                              >
+                                <Trash2 style={{ width: 14 / fitScale, height: 14 / fitScale }} />
+                              </span>
+                            ) : (
+                              <Trash2 className="w-3 h-3" />
+                            )}
+                          </button>
+                        )}
                         {/* Scale handle (bottom-right) */}
                         <div
-                          className="absolute -right-2 -bottom-2 w-4 h-4 bg-white/20 border-2 border-white rounded-full cursor-se-resize shadow pointer-events-auto"
+                          className="touch-none before:content-[''] before:absolute before:-inset-4 absolute -right-2 -bottom-2 w-4 h-4 bg-white/20 border-2 border-white rounded-full cursor-se-resize shadow pointer-events-auto"
                           title="Drag to Scale Text"
-                          onMouseDown={(e) => {
+                          onPointerDown={(e) => {
                             e.stopPropagation();
                             preTransformProjectRef.current = JSON.parse(JSON.stringify(projectRef.current));
                             setIsTransformDragging(true);
@@ -1431,9 +1996,9 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
                         />
                         {/* Rotate handle (top-center) */}
                         <div
-                          className="absolute -top-7 left-1/2 -translate-x-1/2 w-5 h-5 bg-white/[0.15] border border-white/60 rounded-full flex items-center justify-center text-white cursor-pointer shadow hover:scale-110 pointer-events-auto transition"
+                          className="touch-none before:content-[''] before:absolute before:-inset-4 absolute -top-7 left-1/2 -translate-x-1/2 w-5 h-5 bg-white/[0.15] border border-white/60 rounded-full flex items-center justify-center text-white cursor-pointer shadow hover:scale-110 pointer-events-auto transition"
                           title="Rotate Text"
-                          onMouseDown={(e) => {
+                          onPointerDown={(e) => {
                             e.stopPropagation();
                             preTransformProjectRef.current = JSON.parse(JSON.stringify(projectRef.current));
                             setIsTransformDragging(true);
@@ -1471,7 +2036,8 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
                   <div
                     key={item.id}
                     data-selectable-item="true"
-                    onMouseDown={(e) => {
+                    onClick={(e) => e.stopPropagation()}
+                    onPointerDown={(e) => {
                       e.stopPropagation();
                       onSelectItem(item.id);
                       preTransformProjectRef.current = JSON.parse(JSON.stringify(projectRef.current));
@@ -1481,6 +2047,7 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
                       setInitialTransform({ ...item.transform });
                     }}
                     style={{
+                      touchAction: 'none',
                       ...(designCenter ? { left: '50%', top: '50%' } : {}),
                       transform: designCenter
                         ? `translate(-50%, -50%) translate(${posX}px, ${posY}px) scale(${scale}) rotate(${rotation}deg)`
@@ -1530,7 +2097,7 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
                                 onDeleteItem(item.id);
                               }
                             }}
-                            onMouseDown={(e) => {
+                            onPointerDown={(e) => {
                               e.stopPropagation();
                             }}
                             className="absolute -top-3.5 -right-3.5 w-6 h-6 bg-red-600/95 hover:bg-red-500 text-white rounded-full flex items-center justify-center shadow-lg hover:scale-110 active:scale-95 transition pointer-events-auto border border-white/90 z-20 group"
@@ -1540,9 +2107,9 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
                         )}
                         {/* Scale handle (bottom-right) */}
                         <div
-                          className="absolute -right-2 -bottom-2 w-4 h-4 bg-white/20 border-2 border-white rounded-full cursor-se-resize shadow pointer-events-auto"
+                          className="touch-none before:content-[''] before:absolute before:-inset-4 absolute -right-2 -bottom-2 w-4 h-4 bg-white/20 border-2 border-white rounded-full cursor-se-resize shadow pointer-events-auto"
                           title="Drag to Scale Element"
-                          onMouseDown={(e) => {
+                          onPointerDown={(e) => {
                             e.stopPropagation();
                             preTransformProjectRef.current = JSON.parse(JSON.stringify(projectRef.current));
                             setIsTransformDragging(true);
@@ -1553,9 +2120,9 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
                         />
                         {/* Rotate handle (top-center) */}
                         <div
-                          className="absolute -top-7 left-1/2 -translate-x-1/2 w-5 h-5 bg-white/[0.15] border border-white/60 rounded-full flex items-center justify-center text-white cursor-pointer shadow hover:scale-110 pointer-events-auto transition"
+                          className="touch-none before:content-[''] before:absolute before:-inset-4 absolute -top-7 left-1/2 -translate-x-1/2 w-5 h-5 bg-white/[0.15] border border-white/60 rounded-full flex items-center justify-center text-white cursor-pointer shadow hover:scale-110 pointer-events-auto transition"
                           title="Rotate Element"
-                          onMouseDown={(e) => {
+                          onPointerDown={(e) => {
                             e.stopPropagation();
                             preTransformProjectRef.current = JSON.parse(JSON.stringify(projectRef.current));
                             setIsTransformDragging(true);
@@ -1610,6 +2177,9 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
                     e.stopPropagation();
                     if (captionItem) onSelectItem(captionItem.id);
                   }}
+                  onTurnOffCaptions={onTurnOffCaptions}
+                  turnOffScale={fitScale}
+                  turnOffCoarse={isCoarsePointer}
                 />
               );
             })()}
@@ -1696,7 +2266,7 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
               // at position_y (0.4 = upper-half band above the divider).
               const cueHasOwnY =
                 (captionScope === 'cue' && activeCue?.position_y !== undefined) || splitCaptionCueY !== undefined;
-              const effAnchorY = cueHasOwnY ? 'bottom' : effectiveCaptionCoords.anchorY;
+              const effAnchorY = activeCue.position_anchor ?? (cueHasOwnY ? 'bottom' : effectiveCaptionCoords.anchorY);
               const anchorTransform =
                 effAnchorY === 'center'
                   ? 'translate(-50%, -50%)'
@@ -1719,9 +2289,12 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
                     // Anchored like the exported ASS (bottom edge at effY for \an2 styles,
                     // center/top for the middle/top unset-position defaults).
                     transform: anchorTransform,
+                    // Lift the selected caption (and its turn-off control) above the
+                    // generic non-text transform-handle box, which otherwise swallows taps.
+                    zIndex: isCaptionSelected ? 30 : undefined,
                   }}
                   data-selectable-item="true"
-                  className={`absolute text-center pointer-events-auto select-none max-w-[88%] transition-opacity ${
+                  className={`absolute text-center pointer-events-auto select-none touch-none max-w-[88%] transition-opacity ${
                     isDraggingCaption ? 'cursor-grabbing opacity-90' : 'cursor-grab opacity-100'
                   }`}
                 >
@@ -1783,6 +2356,37 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
                       )}
                     </span>
 
+                    {isCaptionSelected && !isDraggingCaption && viewMode === 'edit' && onTurnOffCaptions && (
+                      <button
+                        type="button"
+                        aria-label="Turn off captions"
+                        title="Turn off captions (turn them back on with Captions On)"
+                        onClick={(e) => { e.stopPropagation(); onTurnOffCaptions(); }}
+                        onPointerDown={(e) => { e.stopPropagation(); }}
+                        className={isCoarsePointer
+                          ? "absolute z-40 pointer-events-auto flex items-center justify-center bg-transparent"
+                          : "absolute -top-4 left-1/2 -translate-x-1/2 w-6 h-6 bg-red-600/95 hover:bg-red-500 text-white rounded-full flex items-center justify-center shadow-lg z-40 pointer-events-auto max-md:after:content-[''] max-md:after:absolute max-md:after:-inset-[15px]"}
+                        style={isCoarsePointer ? {
+                          width: 44 / fitScale,
+                          height: 44 / fitScale,
+                          // Corner-attached so the control never covers caption text, and
+                          // flipped below the chip when the caption sits near the canvas top.
+                          right: -10 / fitScale,
+                          ...(effY > 0.28 ? { top: -50 / fitScale } : { bottom: -50 / fitScale }),
+                        } : undefined}
+                      >
+                        {isCoarsePointer ? (
+                          <span
+                            className="rounded-full bg-red-600/95 text-white flex items-center justify-center shadow-lg"
+                            style={{ width: 26 / fitScale, height: 26 / fitScale }}
+                          >
+                            <Trash2 style={{ width: 14 / fitScale, height: 14 / fitScale }} />
+                          </span>
+                        ) : (
+                          <Trash2 className="w-3 h-3" />
+                        )}
+                      </button>
+                    )}
                     {/* Corner handles on legacy caption for font size scaling */}
                     {isCaptionSelected && !isDraggingCaption && viewMode === 'edit' && (
                       <>
@@ -1899,7 +2503,7 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
 
             {/* FLOATING SCOPE PILL & QUICK PRESETS MICRO-BAR */}
             {isCaptionSelected && !isDraggingCaption && viewMode === 'edit' && (
-              <div className="absolute top-3 left-1/2 -translate-x-1/2 z-40 flex items-center gap-1.5 glass-overlay rounded-xl px-2 py-1 shadow-2xl animate-fadeIn select-none whitespace-nowrap">
+              <div onPointerDown={e=>e.stopPropagation()} className="absolute top-3 left-1/2 -translate-x-1/2 z-40 flex flex-wrap justify-center items-center gap-1.5 glass-overlay rounded-xl px-2 py-1 shadow-2xl animate-fadeIn select-none whitespace-nowrap w-max max-w-[calc(100%-16px)]">
                 {/* Scope Toggle */}
                 <div className="flex items-center bg-black/60 rounded-lg p-0.5 ">
                   <button
@@ -1943,6 +2547,14 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
 
                 <div className="w-px h-4 bg-neutral-700 mx-0.5" />
 
+                {captionScope === 'cue' && activeCue && (
+                  <button type="button" title="Remove this cue's manual position and inherit track or scene placement"
+                    className="px-2 py-0.5 rounded text-[10px] font-medium text-neutral-300 hover:text-white hover:bg-neutral-800 transition cursor-pointer"
+                    onClick={e=>{e.stopPropagation();if(!onUpdateCaptionPosition)return;onUpdateCaptionPosition({cueId:activeCue.id,resetCuePosition:true},{recordHistory:true,markAsDirty:true});}}>
+                    Inherit Position
+                  </button>
+                )}
+
                 {/* Quick Presets */}
                 <button
                   type="button"
@@ -1951,7 +2563,8 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
                     handleResetPosition('top');
                   }}
                   title="Align to Safe Top (20%)"
-                  className="px-2 py-0.5 rounded text-[10px] font-medium text-neutral-300 hover:text-white hover:bg-neutral-800 transition cursor-pointer"
+                  aria-pressed={Math.abs(effectiveCaptionCoords.y-.2)<.002 && Math.abs(effectiveCaptionCoords.x-.5)<.002}
+                  className={`px-2 py-0.5 rounded text-[10px] font-medium transition cursor-pointer ${Math.abs(effectiveCaptionCoords.y-.2)<.002 && Math.abs(effectiveCaptionCoords.x-.5)<.002 ? 'bg-white/20 text-white ring-1 ring-white/30' : 'text-neutral-300 hover:text-white hover:bg-neutral-800'}`}
                 >
                   Top (20%)
                 </button>
@@ -1962,7 +2575,8 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
                     handleResetPosition('center');
                   }}
                   title="Align to Horizontal & Vertical Center (50%)"
-                  className="px-2 py-0.5 rounded text-[10px] font-medium text-neutral-300 hover:text-white hover:bg-neutral-800 transition cursor-pointer"
+                  aria-pressed={Math.abs(effectiveCaptionCoords.y-.5)<.002 && Math.abs(effectiveCaptionCoords.x-.5)<.002}
+                  className={`px-2 py-0.5 rounded text-[10px] font-medium transition cursor-pointer ${Math.abs(effectiveCaptionCoords.y-.5)<.002 && Math.abs(effectiveCaptionCoords.x-.5)<.002 ? 'bg-white/20 text-white ring-1 ring-white/30' : 'text-neutral-300 hover:text-white hover:bg-neutral-800'}`}
                 >
                   Center (50%)
                 </button>
@@ -1973,7 +2587,8 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
                     handleResetPosition('safe');
                   }}
                   title="Snap to Safe Bottom (75%)"
-                  className="px-2 py-0.5 rounded text-[10px] font-medium text-emerald-300 hover:text-emerald-200 hover:bg-emerald-950/40 border border-emerald-500/30 transition cursor-pointer"
+                  aria-pressed={Math.abs(effectiveCaptionCoords.y-.75)<.002 && Math.abs(effectiveCaptionCoords.x-.5)<.002}
+                  className={`px-2 py-0.5 rounded text-[10px] font-medium transition cursor-pointer ${Math.abs(effectiveCaptionCoords.y-.75)<.002 && Math.abs(effectiveCaptionCoords.x-.5)<.002 ? 'bg-white/20 text-white ring-1 ring-white/30' : 'text-neutral-300 hover:text-white hover:bg-neutral-800'}`}
                 >
                   Bottom Safe (75%)
                 </button>
@@ -1988,6 +2603,17 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
                 >
                   Reset Center
                 </button>
+                {onTurnOffCaptions && (
+                  <button
+                    type="button"
+                    aria-label="Turn off captions"
+                    title="Turn off captions (turn them back on with Captions On)"
+                    onClick={(e) => { e.stopPropagation(); onTurnOffCaptions(); }}
+                    className="w-5 h-5 rounded-full bg-red-600/95 hover:bg-red-500 text-white flex items-center justify-center cursor-pointer relative max-md:after:content-[''] max-md:after:absolute max-md:after:-inset-[15px]"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                  </button>
+                )}
               </div>
             )}
 
@@ -2041,8 +2667,13 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
               );
             })()}
 
+            {inlineCropOpen && pictureSource && materialized && picturePlacement && activeVideoSrc && <InlineSourceCrop source={pictureSource} original={materialized.source} src={activeVideoSrc} time={targetVideoTime} onCancel={()=>setInlineCropOpen(false)} onApply={source=>{if(baseVideoItem&&onUpdateItemPlacement)onUpdateItemPlacement(baseVideoItem.id,picturePlacement,{recordHistory:true,markAsDirty:true},source);setInlineCropOpen(false)}}/>}
+            {placementEnabled && pictureBox && selectedItemId===baseVideoItem?.id && !inlineCropOpen && <div data-selectable-item="video-placement" data-testid="video-placement-box" className="absolute border-2 border-white pointer-events-auto touch-none cursor-move" style={{left:pictureBox.x,top:pictureBox.y,width:pictureBox.w,height:pictureBox.h}} onPointerDown={e=>beginPlacement(e)} onClick={e=>e.stopPropagation()}>
+              <div className="absolute -top-9 left-0 flex gap-1 whitespace-nowrap bg-black/80 text-white text-[10px]"><span>Move / resize</span><button type="button" data-testid="open-source-crop" className="bg-white/20 p-1" onPointerDown={e=>e.stopPropagation()} onClick={e=>{e.stopPropagation();setInlineCropOpen(true)}}>Crop source</button><button type="button" className="bg-white/20 p-1" onPointerDown={e=>e.stopPropagation()} onClick={e=>{e.stopPropagation();if(materialized&&baseVideoItem)onUpdateItemPlacement?.(baseVideoItem.id,materialized.destination,{recordHistory:true,markAsDirty:true},pictureSource??undefined)}}>Reset position</button><button type="button" data-testid="reset-manual-framing" className="bg-white/20 p-1" onPointerDown={e=>e.stopPropagation()} onClick={e=>{e.stopPropagation();if(baseVideoItem)onUpdateItemPlacement?.(baseVideoItem.id,undefined,{recordHistory:true,markAsDirty:true})}}>Original framing</button></div>
+              {(['nw','ne','sw','se'] as const).map(c=><button key={c} type="button" aria-label={`Resize video ${c}`} data-testid={`video-corner-${c}`} className="absolute w-8 h-8 bg-transparent border-0 p-0 flex items-center justify-center touch-none" style={{left:c.includes('w')?0:undefined,right:c.includes('e')?0:undefined,top:c.includes('n')?0:undefined,bottom:c.includes('s')?0:undefined,cursor:c==='nw'||c==='se'?'nwse-resize':'nesw-resize'}} onPointerDown={e=>beginPlacement(e,c)} onClick={e=>e.stopPropagation()}><span aria-hidden="true" className="pointer-events-none block w-2.5 h-2.5 rounded-full bg-white border border-black"/></button>)}
+            </div>}
             {/* DIRECT MANIPULATION TRANSFORM HANDLES (FOR NON-TEXT ITEMS) */}
-            {selectedItem && selectedItem.type !== 'TEXT' && (
+            {selectedItem && selectedItem.type !== 'TEXT' && selectedItem.type !== 'VIDEO' && (
               <div
                 style={{
                   transform: `translate(${selectedItem.transform?.position_x || 0}px, ${

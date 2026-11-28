@@ -1,3 +1,6 @@
+import type {MeasuredPanelChoice} from '../../../server/src/shared/measuredPanelChoice';
+import {type AutomaticLayoutRange} from '../../lib/automaticLayoutRanges';
+import {type ContentFramingDecision} from '../../../server/src/shared/contentFramingDecision';
 import React from 'react';
 import {
   ChevronUp,
@@ -7,6 +10,13 @@ import { UpdateProjectOptions } from '../../hooks/useEditorProject';
 import { Timeline } from './Timeline';
 
 interface UnifiedTimelineProps {
+  automaticSceneRanges?: AutomaticLayoutRange[];
+  measuredPanelChoices?: MeasuredPanelChoice[];
+  getCurrentSourceVersion?:()=>string|undefined;
+  subjectSourceSize?: {width:number;height:number};
+  contentFramingDecision?: ContentFramingDecision | null;
+  persistedLayoutMode?: string | null;
+  subjectKeyframes?: Array<{ time: number; centerX: number; centerY?: number }> | null;
   project: EditorProject;
   clip?: RenderedClip | null;
   /** Source video the preview plays; the filmstrip grabs instant frames from it. */
@@ -35,6 +45,13 @@ interface UnifiedTimelineProps {
 
 export const UnifiedTimeline: React.FC<UnifiedTimelineProps> = ({
   project,
+  contentFramingDecision = null,
+  persistedLayoutMode = null,
+  automaticSceneRanges = [],
+  measuredPanelChoices,
+  getCurrentSourceVersion,
+  subjectSourceSize,
+  subjectKeyframes = null,
   clip,
   sourceVideoUrl,
   playhead,
@@ -61,7 +78,7 @@ export const UnifiedTimeline: React.FC<UnifiedTimelineProps> = ({
   return (
     <div
       style={!isCollapsed && height ? { height: `${height}px` } : undefined}
-      className={`bg-vc-canvas border-t border-white/[0.08] flex flex-col transition-[height] duration-75 ${
+      className={`vc-timeline-root bg-vc-canvas border-t border-white/[0.08] flex flex-col transition-[height] duration-75 ${
         isCollapsed ? 'h-9' : !height ? 'h-60 sm:h-64 md:h-72' : ''
       } shrink-0 select-none overflow-hidden z-20`}
     >
@@ -94,6 +111,13 @@ export const UnifiedTimeline: React.FC<UnifiedTimelineProps> = ({
         /* Multi-Track Body with Unified Toolbar (single top border) */
         <div className="flex-1 overflow-hidden flex flex-col min-h-0">
           <Timeline
+            automaticSceneRanges={automaticSceneRanges}
+            measuredPanelChoices={measuredPanelChoices}
+            getCurrentSourceVersion={getCurrentSourceVersion}
+            subjectSourceSize={subjectSourceSize}
+            contentFramingDecision={contentFramingDecision}
+            persistedLayoutMode={persistedLayoutMode}
+            subjectKeyframes={subjectKeyframes}
             project={project}
             clip={clip}
             sourceVideoUrl={sourceVideoUrl}

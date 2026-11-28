@@ -1,4 +1,4 @@
-import {candidateRankingDisplay} from './candidateRankingDisplay';
+import {candidateRankingDisplay} from '../../../server/src/shared/candidateRankingDisplay';
 import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Sparkles, Loader2, AlertCircle } from 'lucide-react';

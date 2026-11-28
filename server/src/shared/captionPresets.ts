@@ -1,9 +1,19 @@
+import {getCaptionComicMotion} from './captionComicMotion.js';
+import {getCaptionEchoMotion,type CaptionEchoMotion} from './captionEchoMotion.js';
+import {getCaptionStampMotion,type CaptionStampMotion} from './captionStampMotion.js';
+import { CAPTION_WIDTH_METRICS } from './captionWidthMetrics.js';
+import{isCaptionCaretVisible,getCaptionCaretBlinkBoundaries}from'./captionCaretBlink.js';
+import { POPPINS_BOLD_ADVANCES } from './captionPoppinsMetrics.js';
+import { getCaptionChipStates, type CaptionChipState } from './captionChipState.js';
+import { getCaptionMovingBox, type CaptionMovingBoxState } from './captionMovingBox.js';
+import { layoutCaptionMovingBox, type CaptionBoxLayout } from './captionMovingBoxLayout.js';
+import { getCaptionRollingRows, type CaptionRowChunk, type CaptionRollingRow } from './captionRollingRows.js';
 /**
  * VireoClip caption preset system — the single source of truth shared by the
  * editor (preset gallery cards + live preview) and the FFmpeg/ASS export.
  *
  * This file is imported by both the server (NodeNext) and the Vite frontend, so it
- * must stay dependency-free and must not import anything.
+ * must stay dependency-free apart from pure shared caption helpers.
  *
  * All sizes are expressed in ASS script units for a frame whose short side is 1080
  * (PlayRes 1080x1920 for 9:16, 1080x1080 for 1:1, 1920x1080 for 16:9). The preview
@@ -39,6 +49,21 @@ export const CAPTION_PRESET_IDS = [
   'vireo_capsule',
   'vireo_editorial',
   'vireo_sweep',
+  'word_cut',
+  'soft_build',
+  'typewriter',
+  'soft_cut',
+  'retro_3d',
+  'crossline',
+  'with_backdrop',
+  'glide',
+  'chip_background',
+  'vireo_prism_stamp',
+  'vireo_echo_slide',
+  'vireo_comic_punch',
+  'vireo_comic_default',
+  'vireo_comic_red_green',
+  'vireo_comic_violet_white',
 ] as const;
 
 export type CaptionPresetId = (typeof CAPTION_PRESET_IDS)[number];
@@ -71,12 +96,29 @@ export const PRESET_ONLY_CAPTION_STYLES = [
   'vireo_capsule',
   'vireo_editorial',
   'vireo_sweep',
+  'word_cut',
+  'soft_build',
+  'typewriter',
+  'soft_cut',
+  'retro_3d',
+  'crossline',
+  'with_backdrop',
+  'glide',
+  'chip_background',
+  'vireo_prism_stamp',
+  'vireo_echo_slide',
+  'vireo_comic_punch',
+  'vireo_comic_default',
+  'vireo_comic_red_green',
+  'vireo_comic_violet_white',
 ] as const;
 
 /** Every value accepted for `caption_style`. */
 export const ALL_CAPTION_STYLES = [...LEGACY_CAPTION_STYLES, ...PRESET_ONLY_CAPTION_STYLES] as const;
 
 export const DEFAULT_CAPTION_PRESET_ID: RenderableCaptionPresetId = 'simple';
+/** New captions only. Unknown legacy IDs still resolve to simple. */
+export const NEW_CAPTION_PRESET_ID: RenderableCaptionPresetId = 'vireo_comic_default';
 
 export function isCaptionPresetId(value: unknown): value is CaptionPresetId {
   return typeof value === 'string' && (CAPTION_PRESET_IDS as readonly string[]).includes(value);
@@ -114,7 +156,7 @@ export function resolveRenderPresetId(
 // ── Fonts ────────────────────────────────────────────────────────
 
 /** Fonts the export renderer allows (mirrors SAFE_FONT_FAMILIES in server types). */
-export const CAPTION_RENDER_FONTS = ['Inter', 'Arial', 'Arial Black', 'DejaVu Sans', 'Liberation Sans'] as const;
+export const CAPTION_RENDER_FONTS = ['Komika Axis','Bangers', 'Poppins', 'Montserrat', 'Lemon', 'Cal Sans', 'Bungee', 'Figtree', 'JetBrains Mono', 'League Spartan', 'Inter', 'Arial', 'Arial Black', 'DejaVu Sans', 'Liberation Sans'] as const;
 export type CaptionRenderFont = (typeof CAPTION_RENDER_FONTS)[number];
 export const CAPTION_FALLBACK_FONT: CaptionRenderFont = 'Arial';
 
@@ -123,23 +165,70 @@ export const CAPTION_FALLBACK_FONT: CaptionRenderFont = 'Arial';
  * through libass on the export host; the other CAPTION_RENDER_FONTS stay accepted for
  * API compatibility but may be substituted by the system font matcher.
  */
-export const PRESET_FONT_CHOICES: readonly CaptionRenderFont[] = ['Arial', 'Arial Black'];
+export const PRESET_FONT_CHOICES: readonly CaptionRenderFont[] = ['Komika Axis','Bangers', 'Poppins', 'Montserrat', 'Lemon', 'Cal Sans', 'Arial', 'Arial Black', 'Inter', 'JetBrains Mono', 'League Spartan', 'Figtree', 'Bungee'];
 
 /**
  * libass scales a font so that (ascent + descent) equals the ASS font size, while CSS
- * `font-size` sets the em size. This is em / (ascent + descent) from each font's hhea
- * metrics, verified against libass renders for Arial (0.894) and Arial Black (0.705).
+ * `font-size` sets the em size. Inter, JetBrains Mono and League Spartan use the
+ * Windows ascent/descent metrics selected by libass, verified with actual renders
+ * and fontselect logs. Other historical font ratios are preserved.
  */
 export const FONT_EM_PER_ASS_SIZE: Record<CaptionRenderFont, number> = {
+  Poppins: 1000 / 1762,
+  Montserrat: 1000 / 1562,
+  Lemon: 1000 / 1553,
+  'Cal Sans': 1000 / 1362,
+  Bungee: 1000 / 2574,
+  Bangers:1000/1757,
+  'Komika Axis':1000/1635,
+  Figtree: 1000 / 1201,
+  'JetBrains Mono': 0.638978,
+  'League Spartan': 0.671141,
   Arial: 0.894,
   'Liberation Sans': 0.894,
   'Arial Black': 0.705,
-  Inter: 0.826,
+  Inter: 0.699215,
   'DejaVu Sans': 0.859,
 };
 
+/** Baseline offsets measured against bundled libass faces, as a fraction of ASS size.
+ * Keep historical faces unchanged; these align the newly qualified candidate families. */
+export const FONT_PREVIEW_BASELINE_SHIFT: Partial<Record<CaptionRenderFont, number>> = {
+  Poppins: 0,
+  Montserrat: -0.021978, // -1px at540wide/ASS91, actual utility-CSS pixel check
+  Lemon: 0,
+  'Cal Sans': 0.086022, // 4px at540wide/ASS93, measured against libass pixels
+  Bungee: 0,
+  Bangers:.12,
+  'Komika Axis':0,
+  Figtree: 0.034091, // 1.5px correction at540px wide, qualified with actual renders
+  Inter: 0.05,
+  'JetBrains Mono': 0.014377,
+  'League Spartan': 0.112416,
+};
+
+/** Exact bundled-family bounds. Bungee/Bangers/Komika Axis have qualified metric-specific ranges.
+ * Keep unknown/unqualified families at the historical110 cap. Never derive this from raw size. */
+export function getCaptionFontSizeBounds(fontFamily: unknown): { min: number; max: number } {
+  return { min:32, max:fontFamily === 'Bungee' ? 284 : fontFamily === 'Bangers' || fontFamily === 'Komika Axis' ? 200 : 110 };
+}
+export function clampCaptionFontSize(value: number,fontFamily: unknown,fallback=64):number {
+  const bounds=getCaptionFontSizeBounds(fontFamily);
+  return Math.min(bounds.max,Math.max(bounds.min,Math.round(Number.isFinite(value)?value:Number.isFinite(fallback)?fallback:64)));
+}
+
 /** CSS font stacks used by the preview for each export font. */
 export const FONT_CSS_STACK: Record<CaptionRenderFont, string> = {
+  Poppins: "'Poppins', sans-serif",
+  Montserrat: "'Montserrat', sans-serif",
+  Lemon: "'Lemon', serif",
+  'Cal Sans': "'Cal Sans', sans-serif",
+  Bungee: "'Bungee', sans-serif",
+  Bangers: "'Bangers', sans-serif",
+  'Komika Axis': "'Komika Axis', sans-serif",
+  Figtree: "'Figtree', sans-serif",
+  'JetBrains Mono': "'JetBrains Mono', monospace",
+  'League Spartan': "'League Spartan', sans-serif",
   Arial: "Arial, 'Liberation Sans', Helvetica, sans-serif",
   'Liberation Sans': "'Liberation Sans', Arial, Helvetica, sans-serif",
   'Arial Black': "'Arial Black', 'Arial Bold', Gadget, sans-serif",
@@ -164,7 +253,25 @@ export type CaptionHighlightMode = 'none' | 'active' | 'progressive';
 export type CaptionAnchor = 'top' | 'center' | 'bottom';
 export type CaptionAspect = '9:16' | '1:1' | '16:9';
 
+export type CaptionReveal = 'all' | 'build' | 'character';
+
+export interface CaptionShadowLayer { x?: number; y: number; opacity: number; color: string }
+
 export interface CaptionPresetDefinition {
+  comicNumberColor?: string;
+  cueMotion?: 'stamp'|'echo'|'comic';
+  chips?: {rest:string;active:string;radius:number;paddingX:number;paddingY:number;gap:number};
+  movingBox?: {color:string;radius:number;paddingX:number;paddingY:number};
+  backdropBand?: { color:string; opacity:number; paddingY:number; insetX:number };
+  exitFadeMs?:number;
+  rollingRows?: boolean;
+  wordLift?: { distance: number; durationMs: number };
+  shadowLayers?: readonly CaptionShadowLayer[];
+  /** Separate from its exact label: reference parity is still being qualified. */
+  qualification?: 'candidate';
+  caretColor?: string;
+  /** Timed visibility, shared by preview and ASS. No invented timing for segment-only cues. */
+  reveal?: CaptionReveal;
   id: RenderableCaptionPresetId;
   label: string;
   description: string;
@@ -173,6 +280,7 @@ export interface CaptionPresetDefinition {
   font: {
     family: CaptionRenderFont;
     bold: boolean;
+    weight?: number;
     /** ASS font size (≈ line height in px on a 1080-wide portrait frame). */
     size: number;
     uppercase: boolean;
@@ -229,6 +337,167 @@ const NO_ENTRANCE = { type: 'none', durationMs: 0 } as const;
  * any third-party preset.
  */
 export const CAPTION_PRESETS: Record<RenderableCaptionPresetId, CaptionPresetDefinition> = {
+  vireo_comic_default: {
+    id:'vireo_comic_default',label:'Comic Punch',qualification:'candidate',
+    description:'House comic phrases with an open-license font, yellow numbers and green final-word accents.',sampleText:'Those 15 sea bombs',
+    font:{family:'Bangers',bold:false,size:136,uppercase:true,letterSpacing:0},
+    colors:{text:'#FFFFFF',active:'#20FF35',activeText:'#20FF35',outline:'#000000',shadow:'#FFFFFF',shadowOpacity:0},
+    outline:8,shadow:0,box:null,activeWordBox:null,
+    layout:{anchor:'bottom',marginV:306,marginH:90,maxWordsPerCue:3,maxLines:2,maxCharsPerLine:18},
+    highlight:'none',wordAnimation:NO_ANIMATION,entrance:NO_ENTRANCE,cueMotion:'comic',
+  },
+  vireo_comic_red_green: {
+    id:'vireo_comic_red_green',label:'Comic Punch Red + Green',qualification:'candidate',
+    description:'White phrases, red numbers and green final-word accents. Same comic motion, separate saved preset.',sampleText:'Those 15 sea bombs',
+    font:{family:'Bangers',bold:false,size:136,uppercase:true,letterSpacing:0},
+    comicNumberColor:'#FF4545',
+    colors:{text:'#FFFFFF',active:'#20FF35',activeText:'#20FF35',outline:'#000000',shadow:'#FFFFFF',shadowOpacity:0},
+    outline:8,shadow:0,box:null,activeWordBox:null,
+    layout:{anchor:'bottom',marginV:306,marginH:90,maxWordsPerCue:3,maxLines:2,maxCharsPerLine:18},
+    highlight:'none',wordAnimation:NO_ANIMATION,entrance:NO_ENTRANCE,cueMotion:'comic',
+  },
+  vireo_comic_violet_white: {
+    id:'vireo_comic_violet_white',label:'Comic Punch Violet + White',qualification:'candidate',
+    description:'Violet phrases and numbers with white final-word accents. Same comic motion, separate saved preset.',sampleText:'Those 15 sea bombs',
+    font:{family:'Bangers',bold:false,size:136,uppercase:true,letterSpacing:0},
+    comicNumberColor:'#C59AFF',
+    colors:{text:'#C59AFF',active:'#FFFFFF',activeText:'#FFFFFF',outline:'#000000',shadow:'#FFFFFF',shadowOpacity:0},
+    outline:8,shadow:0,box:null,activeWordBox:null,
+    layout:{anchor:'bottom',marginV:306,marginH:90,maxWordsPerCue:3,maxLines:2,maxCharsPerLine:18},
+    highlight:'none',wordAnimation:NO_ANIMATION,entrance:NO_ENTRANCE,cueMotion:'comic',
+  },
+  vireo_comic_punch: {
+    id:'vireo_comic_punch',label:'Vireo Comic Punch',qualification:'candidate',
+    description:'Comic phrase zoom with persistent numeric yellow and final-word green defaults; per-word colors remain editable.',sampleText:'Those 15 sea bombs',
+    font:{family:'Komika Axis',bold:false,size:125,uppercase:true,letterSpacing:0},
+    colors:{text:'#FFFFFF',active:'#20FF35',activeText:'#20FF35',outline:'#000000',shadow:'#FFFFFF',shadowOpacity:0},
+    outline:8,shadow:0,box:null,activeWordBox:null,
+    layout:{anchor:'bottom',marginV:306,marginH:90,maxWordsPerCue:3,maxLines:2,maxCharsPerLine:18},
+    highlight:'none',wordAnimation:NO_ANIMATION,entrance:NO_ENTRANCE,cueMotion:'comic',
+  },
+  vireo_echo_slide: {
+    id:'vireo_echo_slide',label:'Vireo Echo Slide',qualification:'candidate',
+    description:'Short phrases slide into place with blue echo trails that fade before resting.',sampleText:'Give every idea room',
+    font:{family:'Inter',bold:true,size:88,uppercase:false,letterSpacing:0},
+    colors:{text:'#FFFFFF',active:'#FFFFFF',activeText:'#FFFFFF',outline:'#000000',shadow:'#000000',shadowOpacity:0},
+    outline:0,shadow:0,box:null,activeWordBox:null,
+    shadowLayers:[{x:-24,y:0,opacity:.3,color:'#6D70FF'},{x:-12,y:0,opacity:.5,color:'#55B9FF'}],
+    layout:{anchor:'bottom',marginV:360,marginH:110,maxWordsPerCue:4,maxLines:2,maxCharsPerLine:22},
+    highlight:'none',wordAnimation:NO_ANIMATION,entrance:NO_ENTRANCE,cueMotion:'echo',
+  },
+  vireo_prism_stamp: {
+    id:'vireo_prism_stamp',label:'Vireo Prism Stamp',qualification:'candidate',
+    description:'A tilted word stamp settles into white type with cyan and coral offset layers.',sampleText:'Make every word count',
+    font:{family:'Montserrat',bold:true,size:96,uppercase:true,letterSpacing:0},
+    colors:{text:'#FFFFFF',active:'#FFFFFF',activeText:'#FFFFFF',outline:'#13131B',shadow:'#000000',shadowOpacity:0},
+    outline:1.5,shadow:0,box:null,activeWordBox:null,
+    shadowLayers:[{x:-3,y:2,opacity:1,color:'#26E6D5'},{x:3,y:4,opacity:1,color:'#FF5476'}],
+    layout:{anchor:'bottom',marginV:400,marginH:110,maxWordsPerCue:1,maxLines:1,maxCharsPerLine:18},
+    highlight:'none',wordAnimation:NO_ANIMATION,entrance:NO_ENTRANCE,cueMotion:'stamp',
+  },
+  word_cut: {
+    qualification: 'candidate',
+    id: 'word_cut', label: 'Word Cut',
+    description: 'One word at a time with clean bold type.',
+    sampleText: 'To get started',
+    // Empirically calibrated on four720px-wide applied reference words; UI63is not ASS63.
+    font: { family: 'Inter', bold: true, size: 106, uppercase: false, letterSpacing: 0 },
+    colors: { text: '#FFFFFF', active: '#FFFFFF', activeText: '#FFFFFF', outline: '#000000', shadow: '#000000', shadowOpacity: 0.22 },
+    outline: 0, shadow: 4, box: null, activeWordBox: null,
+    layout: { anchor: 'bottom', marginV: 320, marginH: 70, maxWordsPerCue: 1, maxLines: 2, maxCharsPerLine: 24 },
+    highlight: 'none', wordAnimation: NO_ANIMATION, entrance: NO_ENTRANCE,
+    reveal: 'all',
+  },
+  soft_build: {
+    qualification: 'candidate',
+    id: 'soft_build', label: 'Soft Build',
+    description: 'Words softly appear and build a complete phrase.',
+    sampleText: 'To get started',
+    font: { family: 'League Spartan', bold: false, size: 94, uppercase: false, letterSpacing: 0 },
+    colors: { text: '#FFFFFF', active: '#FFFFFF', activeText: '#FFFFFF', outline: '#000000', shadow: '#000000', shadowOpacity: 0.22 },
+    outline: 0, shadow: 4, box: null, activeWordBox: null,
+    layout: { anchor: 'bottom', marginV: 320, marginH: 70, maxWordsPerCue: 5, maxLines: 2, maxCharsPerLine: 24 },
+    highlight: 'none', wordAnimation: NO_ANIMATION, entrance: NO_ENTRANCE,
+    reveal: 'build',
+  },
+  typewriter: {
+    qualification: 'candidate',
+    id: 'typewriter', label: 'Typewriter',
+    caretColor: '#F7C204',
+    description: 'Monospaced characters reveal with speech timing.',
+    sampleText: 'To get started',
+    // Native720 same-phrase calibration, then actual Studio/save/Quick-render qualified.
+    // Size correction only; candidate status still covers timing/readability gaps.
+    font: { family: 'JetBrains Mono', bold: true, size: 87, uppercase: false, letterSpacing: 0 },
+    colors: { text: '#FFFFFF', active: '#FFFFFF', activeText: '#FFFFFF', outline: '#000000', shadow: '#000000', shadowOpacity: 0 },
+    outline: 0, shadow: 0, box: null, activeWordBox: null,
+    layout: { anchor: 'bottom', marginV: 320, marginH: 70, maxWordsPerCue: 5, maxLines: 2, maxCharsPerLine: 24 },
+    highlight: 'none', wordAnimation: NO_ANIMATION, entrance: NO_ENTRANCE,
+    reveal: 'character',
+  },
+  soft_cut: {
+    qualification: 'candidate', id: 'soft_cut', label: 'Soft Cut',
+    description: 'Cream semibold words with layered vertical shadows.', sampleText: 'To get started',
+    font: { family: 'Figtree', bold: false, weight: 600, size: 88, uppercase: false, letterSpacing: 0 },
+    colors: { text: '#F0E6B5', active: '#F0E6B5', activeText: '#F0E6B5', outline: '#000000', shadow: '#000000', shadowOpacity: 0 },
+    outline: 0, shadow: 0, shadowLayers: [{ y: 5.52, opacity: .4, color: '#000000' }, { y: 1.84, opacity: .3, color: '#000000' }],
+    box: null, activeWordBox: null,
+    layout: { anchor: 'bottom', marginV: 320, marginH: 70, maxWordsPerCue: 1, maxLines: 2, maxCharsPerLine: 24 },
+    highlight: 'none', wordAnimation: NO_ANIMATION, entrance: NO_ENTRANCE, reveal: 'all',
+  },
+  chip_background: {
+    qualification:'candidate',id:'chip_background',label:'Chip background',
+    description:'Separate white word chips turn yellow and lift on the active word.',sampleText:'To get started',
+    font:{family:'Poppins',bold:true,size:100,uppercase:false,letterSpacing:0},
+    colors:{text:'#111111',active:'#F7C204',activeText:'#111111',outline:'#000000',shadow:'#000000',shadowOpacity:0},
+    outline:0,shadow:0,chips:{rest:'#FFFFFF',active:'#F7C204',radius:12,paddingX:14,paddingY:10,gap:24},
+    box:null,activeWordBox:null,
+    layout:{anchor:'bottom',marginV:320,marginH:70,maxWordsPerCue:4,maxLines:2,maxCharsPerLine:10},
+    highlight:'none',wordAnimation:NO_ANIMATION,entrance:NO_ENTRANCE,reveal:'all',
+  },
+  glide: {
+    qualification: 'candidate', id: 'glide', label: 'Glide',
+    description: 'A rounded orange highlight glides between fixed white words.', sampleText: 'To get started',
+    font: { family: 'Montserrat', bold: false, weight:800, size: 91, uppercase: false, letterSpacing: 0 },
+    colors: { text: '#FFFFFF', active: '#FF4D2E', activeText: '#FFFFFF', outline: '#000000', shadow: '#000000', shadowOpacity: 0 },
+    outline: 0, shadow: 0, movingBox:{color:'#FF4D2E',radius:12,paddingX:12,paddingY:10},
+    box: null, activeWordBox: null,
+    layout: { anchor: 'bottom', marginV: 320, marginH: 70, maxWordsPerCue: 4, maxLines: 2, maxCharsPerLine: 10 },
+    highlight: 'none', wordAnimation: NO_ANIMATION, entrance: NO_ENTRANCE, reveal: 'all',
+  },
+  with_backdrop: {
+    qualification: 'candidate', id: 'with_backdrop', label: 'With Backdrop',
+    description: 'Yellow rounded display text builds above a broad dark band, then fades away.', sampleText: 'To get started',
+    font: { family: 'Lemon', bold: false, size: 62, uppercase: false, letterSpacing: 0 },
+    colors: { text: '#F4FF5B', active: '#F4FF5B', activeText: '#F4FF5B', outline: '#000000', shadow: '#000000', shadowOpacity: .3 },
+    outline: 0, shadow: 1, backdropBand: { color:'#000000',opacity:.35,paddingY:28,insetX:24 }, exitFadeMs:160,
+    box: null, activeWordBox: null,
+    layout: { anchor: 'bottom', marginV: 320, marginH: 70, maxWordsPerCue: 4, maxLines: 2, maxCharsPerLine: 10 },
+    highlight: 'none', wordAnimation: NO_ANIMATION, entrance: NO_ENTRANCE, reveal: 'build',
+  },
+  crossline: {
+    qualification: 'candidate', id: 'crossline', label: 'Crossline',
+    description: 'Two staggered rows replace alternately with upward slide and fade.', sampleText: 'To get started clipping with AI today',
+    font: { family: 'Cal Sans', bold: false, size: 93, uppercase: false, letterSpacing: 0 },
+    colors: { text: '#FFFFFF', active: '#FFFFFF', activeText: '#FFFFFF', outline: '#000000', shadow: '#000000', shadowOpacity: 0 },
+    outline: 0, shadow: 0, rollingRows: true,
+    shadowLayers: [{ y: 5.52, opacity: .4, color: '#000000' }, { y: 1.84, opacity: .3, color: '#000000' }],
+    box: null, activeWordBox: null,
+    layout: { anchor: 'bottom', marginV: 320, marginH: 70, maxWordsPerCue: 6, maxLines: 2, maxCharsPerLine: 10 },
+    highlight: 'none', wordAnimation: NO_ANIMATION, entrance: NO_ENTRANCE, reveal: 'all',
+  },
+  retro_3d: {
+    qualification: 'candidate', id: 'retro_3d', label: 'Retro 3D',
+    description: 'Yellow display type with orange extrusion and lifting white active words.', sampleText: 'To get started',
+    font: { family: 'Bungee', bold: false, size: 180, uppercase: true, letterSpacing: 0 },
+    colors: { text: '#FFD23F', active: '#FFFFFF', activeText: '#FFFFFF', outline: '#1B1B1B', shadow: '#E4572E', shadowOpacity: 0 },
+    outline: 2, shadow: 0,
+    shadowLayers: [6,5,4,3,2,1].map(step => ({x:step*1.5,y:step*2,opacity:1,color:'#E4572E'})),
+    wordLift: { distance: 10, durationMs: 140 },
+    box: null, activeWordBox: null,
+    layout: { anchor: 'bottom', marginV: 320, marginH: 70, maxWordsPerCue: 3, maxLines: 2, maxCharsPerLine: 12 },
+    highlight: 'active', wordAnimation: NO_ANIMATION, entrance: NO_ENTRANCE, reveal: 'all',
+  },
   karaoke: {
     id: 'karaoke',
     label: 'Karaoke',
@@ -600,7 +869,22 @@ export const CAPTION_PRESETS: Record<RenderableCaptionPresetId, CaptionPresetDef
 };
 
 export const CAPTION_PRESET_LABELS: Record<CaptionPresetId, string> = {
-  none: 'No Caption',
+  none: 'No captions',
+  vireo_prism_stamp: CAPTION_PRESETS.vireo_prism_stamp.label,
+  vireo_echo_slide: CAPTION_PRESETS.vireo_echo_slide.label,
+  vireo_comic_punch: CAPTION_PRESETS.vireo_comic_punch.label,
+  vireo_comic_default: CAPTION_PRESETS.vireo_comic_default.label,
+  vireo_comic_red_green: CAPTION_PRESETS.vireo_comic_red_green.label,
+  vireo_comic_violet_white: CAPTION_PRESETS.vireo_comic_violet_white.label,
+  chip_background: CAPTION_PRESETS.chip_background.label,
+  glide: CAPTION_PRESETS.glide.label,
+  with_backdrop: CAPTION_PRESETS.with_backdrop.label,
+  crossline: CAPTION_PRESETS.crossline.label,
+  retro_3d: CAPTION_PRESETS.retro_3d.label,
+  soft_cut: CAPTION_PRESETS.soft_cut.label,
+  word_cut: CAPTION_PRESETS.word_cut.label,
+  soft_build: CAPTION_PRESETS.soft_build.label,
+  typewriter: CAPTION_PRESETS.typewriter.label,
   karaoke: CAPTION_PRESETS.karaoke.label,
   deep_diver: CAPTION_PRESETS.deep_diver.label,
   youshaei: CAPTION_PRESETS.youshaei.label,
@@ -674,6 +958,20 @@ export interface CaptionPresetOverrides {
 }
 
 export interface ResolvedCaptionStyle {
+  comicHalo?:boolean;
+  wordSpacing?:number;
+  comicNumberColor?: string;
+  cueMotion?: 'stamp'|'echo'|'comic';
+  chips?: {rest:string;active:string;radius:number;paddingX:number;paddingY:number;gap:number};
+  movingBox?: {color:string;radius:number;paddingX:number;paddingY:number};
+  backdropBand?: { color:string; opacity:number; paddingY:number; insetX:number };
+  exitFadeMs?:number;
+  rollingRows?: boolean;
+  wordLift?: { distance: number; durationMs: number };
+  fontWeight?: number;
+  shadowLayers?: readonly CaptionShadowLayer[];
+  caretColor?: string;
+  reveal: CaptionReveal;
   presetId: RenderableCaptionPresetId;
   playResX: number;
   playResY: number;
@@ -770,7 +1068,7 @@ export function getCaptionPlayRes(aspect: string | undefined): { x: number; y: n
 }
 
 /** Sanitizes untrusted override input (API payloads, stored configs) into a clean object. */
-export function sanitizePresetOverrides(input: unknown): CaptionPresetOverrides {
+export function sanitizePresetOverrides(input: unknown, fontFamilyContext?: unknown): CaptionPresetOverrides {
   const out: CaptionPresetOverrides = {};
   if (!input || typeof input !== 'object') return out;
   const o = input as Record<string, unknown>;
@@ -843,7 +1141,8 @@ export function sanitizePresetOverrides(input: unknown): CaptionPresetOverrides 
     out.highlightKeywordColor = sanitizeHexColor(o.highlightKeywordColor, '#FFE500');
   }
   if (o.fontSize !== undefined) {
-    const n = clampNum(o.fontSize, 32, 110, NaN);
+    const bounds=getCaptionFontSizeBounds(out.fontFamily ?? fontFamilyContext);
+    const n = clampNum(o.fontSize, bounds.min, bounds.max, NaN);
     if (Number.isFinite(n)) out.fontSize = Math.round(n);
   }
   if (o.position === 'top' || o.position === 'center' || o.position === 'bottom') out.position = o.position;
@@ -870,7 +1169,7 @@ export function resolveCaptionPreset(
 ): ResolvedCaptionStyle {
   const id: RenderableCaptionPresetId = isRenderablePresetId(presetId) ? presetId : DEFAULT_CAPTION_PRESET_ID;
   const p = CAPTION_PRESETS[id];
-  const o = sanitizePresetOverrides(rawOverrides);
+  const o = sanitizePresetOverrides(rawOverrides,p.font.family);
   const playRes = getCaptionPlayRes(aspect);
   const vScale = playRes.y / 1920;
 
@@ -934,7 +1233,7 @@ export function resolveCaptionPreset(
   const activeColor = o.activeColor ?? p.colors.active;
   const activeTextColor = p.activeWordBox ? p.colors.activeText : o.activeColor ?? p.colors.activeText;
 
-  const fontSize = o.fontSize !== undefined ? Math.min(110, Math.max(32, Math.round(o.fontSize))) : p.font.size;
+  const fontSize = o.fontSize !== undefined ? clampCaptionFontSize(o.fontSize,fontNorm.font) : p.font.size;
   const letterSpacing = o.letterSpacing !== undefined ? o.letterSpacing : p.font.letterSpacing;
 
   const wordAnimation = {
@@ -946,12 +1245,20 @@ export function resolveCaptionPreset(
 
   return {
     presetId: id,
+    chips: o.boxEnabled || o.bold===false || o.uppercase===true || (o.outlineWidth??0)>0 || o.shadowEnabled===true || (o.shadowDepth??0)>0 ? undefined : p.chips?{...p.chips,active:o.activeColor??p.chips.active}:undefined,
+    movingBox: o.boxEnabled || o.bold===true || o.uppercase===true || (o.outlineWidth??0)>0 || o.shadowEnabled===true || (o.shadowDepth??0)>0 ? undefined : p.movingBox?{...p.movingBox,color:o.activeColor??p.movingBox.color}:undefined,
+    backdropBand:o.boxEnabled===true?undefined:p.backdropBand, exitFadeMs:p.exitFadeMs,
+    rollingRows: p.rollingRows,
+    wordLift: p.wordLift,
+    reveal: p.reveal ?? 'all',
+    caretColor: p.caretColor,
     playResX: playRes.x,
     playResY: playRes.y,
     fontFamily: fontNorm.font,
     requestedFontFamily: fontNorm.fellBack ? o.fontFamily : undefined,
     fontFallback: fontNorm.fellBack,
     bold: o.bold ?? p.font.bold,
+    fontWeight: (o.bold === undefined || o.bold === p.font.bold) && fontNorm.font === p.font.family ? p.font.weight : undefined,
     fontSize,
     uppercase: o.uppercase ?? p.font.uppercase,
     letterSpacing,
@@ -963,6 +1270,12 @@ export function resolveCaptionPreset(
     shadowColor,
     shadowOpacity,
     shadowDepth,
+    comicNumberColor: p.comicNumberColor,
+    cueMotion: p.cueMotion,
+    wordSpacing:p.cueMotion==='comic'?12:0,
+    comicHalo:p.cueMotion==='comic'&&!box&&o.shadowEnabled===undefined&&o.shadowDepth===undefined&&o.shadowOpacity===undefined&&o.shadowColor===undefined,
+    // Explicit shadow/box controls replace the layered preset shadow.
+    shadowLayers: box || o.shadowEnabled !== undefined || o.shadowDepth !== undefined || o.shadowOpacity !== undefined || o.shadowColor !== undefined ? undefined : p.shadowLayers,
     box,
     activeWordBox: p.activeWordBox ? { ...p.activeWordBox } : null,
     alignment,
@@ -993,6 +1306,8 @@ export interface WordCustomStyle {
 }
 
 export interface PresetTimedWord {
+  /** Original clip-local display constituent spans, not newly aligned words. */
+  originalTimedParts?: Array<{text:string;start:number;end:number}>;
   text: string;
   start: number;
   end: number;
@@ -1001,7 +1316,16 @@ export interface PresetTimedWord {
   customStyle?: WordCustomStyle;
 }
 
+/** Module-private, non-serializable provenance minted only by regroupCuesForPreset (JSON/persistence drops symbols). */
+const SHORT_GAP_HOLD=Symbol('shortGapHoldUntil');
+export function getShortGapHoldUntil(cue: object): number|undefined {
+  const v=(cue as any)?.[SHORT_GAP_HOLD];return typeof v==='number'&&Number.isFinite(v)?v:undefined;
+}
+function withoutHoldMark<T extends object>(cue:T):T{const c:any={...cue};delete c[SHORT_GAP_HOLD];return c;}
+
 export interface PresetTimedCue {
+  /** Preserved placement provenance supplied by the scene-placement owner. */
+  position_anchor?: 'bottom' | 'center';
   id: string;
   start: number;
   end: number;
@@ -1059,7 +1383,20 @@ export function enforceZeroOverlap<T extends PresetTimedCue>(cues: T[]): T[] {
     const current = sorted[i];
     const next = sorted[i + 1];
     if (current.end > next.start) {
-      const clampedEnd = Math.max(current.start + 0.05, Number(next.start.toFixed(3)));
+      const nextStart = Number(next.start.toFixed(3));
+      const onlyWord = Array.isArray(current.words) && current.words.length === 1 ? current.words[0] : undefined;
+      // An exact single-word envelope already has a measured positive span.
+      // A 50ms display floor must not grow it over the next distinct onset.
+      // Keep source word clocks intact; only the display envelope yields.
+      // Manual holds, equal starts and larger overlaps retain legacy behavior.
+      if (onlyWord && Number.isFinite(onlyWord.start) && Number.isFinite(onlyWord.end) &&
+          Number(onlyWord.start.toFixed(3)) === current.start && Number(onlyWord.end.toFixed(3)) === current.end &&
+          onlyWord.end > onlyWord.start && nextStart > current.start && Number((nextStart-current.start).toFixed(3)) < 0.05 &&
+          Number((current.end-nextStart).toFixed(3)) <= 0.08) {
+        current.end = nextStart;
+        continue;
+      }
+      const clampedEnd = Math.max(current.start + 0.05, nextStart);
       current.end = clampedEnd;
 
       if (Array.isArray(current.words) && current.words.length > 0) {
@@ -1111,6 +1448,39 @@ export function enforceZeroOverlap<T extends PresetTimedCue>(cues: T[]): T[] {
   return sorted;
 }
 
+/** Estimated static line width in ASS units. Uses bundled-face advances with a
+ * reserve for kerning differences, stroke and browser rounding. This is not a
+ * shaping engine: a single oversized token is retained, never silently clipped. */
+export function estimateCaptionLineWidth(text: string, style: ResolvedCaptionStyle): number {
+  const metrics=CAPTION_WIDTH_METRICS[style.fontFamily] ?? CAPTION_WIDTH_METRICS.Arial;
+  const chars=Array.from(style.uppercase ? text.toUpperCase() : text);
+  const advance=chars.reduce((sum,c)=>sum+(metrics[c] ?? 1),0);
+  return advance*style.fontSize*FONT_EM_PER_ASS_SIZE[style.fontFamily]
+    + Math.max(0,chars.length-1)*style.letterSpacing + chars.filter(c=>c===' ').length*(style.wordSpacing??0);
+}
+
+function fitCaptionLines(words: string[], maxLines: number, maxChars: number,
+  width?: { measure: (text:string)=>number; available:number }): string | null {
+  const joined=words.join(' ');
+  const fits=(line:string)=>!width || width.measure(line)<=width.available;
+  if (joined.length<=maxChars && fits(joined)) return joined;
+  if (maxLines>1 && words.length>1) {
+    // Preserve historical line breaks whenever they already fit physically.
+    const historical=balanceLineSplit(words,maxChars);
+    const priorLines=historical.split('\\N');
+    if(priorLines.every(l=>l.length<=maxChars && fits(l))) return historical;
+    let best:string|null=null,score=Infinity;
+    for(let i=1;i<words.length;i++) {
+      const a=words.slice(0,i).join(' '),b=words.slice(i).join(' ');
+      if(a.length>maxChars || b.length>maxChars || !fits(a) || !fits(b)) continue;
+      const diff=width?Math.abs(width.measure(a)-width.measure(b)):Math.abs(a.length-b.length);
+      if(diff<score){best=a+'\\N'+b;score=diff;}
+    }
+    return best;
+  }
+  return null;
+}
+
 /**
  * Groups timed words into short caption cues. Breaks on: max words, pauses > pauseBreak,
  * trailing punctuation, character budget, or cue duration > 3.2s.
@@ -1120,7 +1490,8 @@ export function groupWordsIntoCues(
   maxWords = 4,
   maxLines = 2,
   maxCharsPerLine = 28,
-  pauseBreak = 0.45
+  pauseBreak = 0.45,
+  width?: { measure: (text:string)=>number; available:number }
 ): PresetTimedCue[] {
   if (!tokens || tokens.length === 0) return [];
 
@@ -1134,11 +1505,11 @@ export function groupWordsIntoCues(
   const flush = () => {
     if (currentWords.length === 0) return;
     const start = currentWords[0].start;
-    const end = Math.max(start + 0.05, currentWords[currentWords.length - 1].end);
+    const end = safeMaxWords === 1 ? currentWords[0].end : Math.max(start + 0.05, currentWords[currentWords.length - 1].end);
     const rawText = currentWords.map((t) => t.text).join(' ');
 
-    let formattedText = rawText;
-    if (maxLines > 1 && rawText.length > maxCharsPerLine && currentWords.length >= 2) {
+    let formattedText = width ? (fitCaptionLines(currentWords.map(w=>w.text),maxLines,maxCharsPerLine,width) ?? rawText) : rawText;
+    if (!width && maxLines > 1 && rawText.length > maxCharsPerLine && currentWords.length >= 2) {
       formattedText = balanceLineSplit(currentWords.map((t) => t.text), maxCharsPerLine);
     }
 
@@ -1163,11 +1534,12 @@ export function groupWordsIntoCues(
     const wouldExceedWords = currentWords.length >= safeMaxWords;
     const currentText = currentWords.map((t) => t.text).join(' ');
     const wouldExceedChars = (currentText + ' ' + tok.text).length > totalMaxChars;
+    const wouldExceedWidth = !!width && !fitCaptionLines([...currentWords.map(w=>w.text),tok.text],maxLines,maxCharsPerLine,width);
     const wouldExceedDuration = currentWords.length > 0 && tok.end - currentWords[0].start > 3.2;
 
     if (
       currentWords.length > 0 &&
-      (hasPause || prevHasPunctuation || wouldExceedWords || wouldExceedChars || wouldExceedDuration)
+      (hasPause || prevHasPunctuation || wouldExceedWords || wouldExceedChars || wouldExceedDuration || wouldExceedWidth)
     ) {
       flush();
     }
@@ -1201,27 +1573,52 @@ export function regroupCuesForPreset(cues: PresetTimedCue[], style: ResolvedCapt
   timingMode: 'word' | 'segment';
   cues: PresetTimedCue[];
 } {
-  const words: PresetTimedWord[] = [];
-  for (const c of cues || []) {
-    for (const w of c.words || []) {
-      const text = String(w.text ?? w.word ?? '').trim();
-      if (!text || !Number.isFinite(w.start) || !Number.isFinite(w.end) || w.end <= w.start) continue;
-      words.push({ text: style.uppercase ? text.toUpperCase() : text, start: w.start, end: w.end, customStyle: w.customStyle });
+  let hasWords = false;
+  const result: PresetTimedCue[] = [];
+  for (const cue of cues || []) {
+    const words = getValidCueWords(cue).map(w => ({...w, text:style.uppercase ? w.text.toUpperCase() : w.text}));
+    if (!words.length) {
+      result.push({...withoutHoldMark(cue),text:formatSegmentCueText(cue.text,style)});
+      continue;
+    }
+    hasWords = true;
+    if (canUseCaptionRollingRows(cue,style)) {
+      result.push({...withoutHoldMark(cue), words, text:words.map(w=>w.text).join(' ')});
+      continue;
+    }
+    // An edited cue is a metadata/timeline boundary. Never merge across it:
+    // manual positions, preset overrides and automatic scene anchors can differ.
+    // Special kinetic geometry has its own measured layout. Ordinary phrase
+    // captions must fit physically, not merely satisfy a character count.
+    const width = style.chips || style.movingBox || style.rollingRows ? undefined : {
+      measure:(text:string)=>estimateCaptionLineWidth(text,style),
+      available:Math.max(1,(style.playResX-style.marginL-style.marginR
+        -2*(style.box?.padding ?? 0)-4*style.outlineWidth)*0.94),
+    };
+    const parts = groupWordsIntoCues(words,style.maxWordsPerCue,style.maxLines,style.maxCharsPerLine,0.45,width);
+    for (let i=0;i<parts.length;i++) {
+      const part=parts[i];
+      const start=Math.max(cue.start,part.start);
+      // Separately observed Word Cut / Soft Cut applied previews keep the last
+      // displayed word through short inter-word pauses.
+      // Only extend inside this original edited cue, never through a scene/preset/
+      // manual-position boundary, a long silence, or beyond the final word.
+      const nextPart=parts[i+1];
+      const gap=nextPart?Number((nextPart.start-part.end).toFixed(3)):0;
+      const holdShortGap=(style.presetId==='word_cut'||style.presetId==='soft_cut')&&style.maxWordsPerCue===1
+        &&(!cue.presetOverride||cue.presetOverride===style.presetId)
+        &&gap>0&&gap<=0.45;
+      const keepIdleCaret=style.presetId==='typewriter' && !nextPart;
+      const end=Math.min(cue.end,keepIdleCaret?cue.end:holdShortGap?nextPart.start:part.end);
+      if (end<=start) continue;
+      result.push({...withoutHoldMark(cue),...part,id:parts.length===1?cue.id:`${cue.id}:part${i+1}`,start,end,
+        tokens:part.words,
+        position_x:cue.position_x,position_y:cue.position_y,position_anchor:cue.position_anchor,
+        presetOverride:cue.presetOverride,styleOverrides:cue.styleOverrides,
+        ...(holdShortGap&&nextPart&&end===nextPart.start?{[SHORT_GAP_HOLD]:nextPart.start}:{})});
     }
   }
-  if (words.length > 0) {
-    words.sort((a, b) => a.start - b.start);
-    return {
-      timingMode: 'word',
-      cues: groupWordsIntoCues(words, style.maxWordsPerCue, style.maxLines, style.maxCharsPerLine),
-    };
-  }
-  return {
-    timingMode: 'segment',
-    cues: enforceZeroOverlap(
-      (cues || []).map((c) => ({ id: c.id, start: c.start, end: c.end, text: formatSegmentCueText(c.text, style) }))
-    ),
-  };
+  return {timingMode:hasWords?'word':'segment',cues:enforceZeroOverlap(result)};
 }
 
 // ── Word timing slices ───────────────────────────────────────────
@@ -1259,6 +1656,7 @@ export function getValidCueWords(cue: PresetTimedCue): PresetTimedWord[] {
         start,
         end,
         customStyle: w.customStyle,
+        ...(Array.isArray(w.originalTimedParts)?{originalTimedParts:w.originalTimedParts.map(p=>({...p}))}:{}),
       };
     })
     .filter((w) => w.text.length > 0 && w.end > w.start)
@@ -1269,8 +1667,34 @@ export function getValidCueWords(cue: PresetTimedCue): PresetTimedWord[] {
  * Splits a cue into strictly sequential slices, one per active word plus pauses.
  * Small gaps (≤ 0.25s) keep the previous word highlighted to avoid flicker.
  */
-export function computeCueWordSlices(cue: PresetTimedCue, validWords = getValidCueWords(cue)): CueWordSlice[] {
+/**
+ * Word Cut / Soft Cut single-word cues keep the displayed word through a short
+ * inter-word pause. regroupCuesForPreset already ends such a cue at the next
+ * word's onset (never beyond it); this tells the slice builder to show the word
+ * until that cue end. Display only: the measured word clocks are not changed.
+ */
+export function shouldHoldSingleWordThroughGap(style: Pick<ResolvedCaptionStyle,'presetId'|'maxWordsPerCue'>, cue: Pick<PresetTimedCue,'presetOverride'>): boolean {
+  return (style.presetId==='word_cut'||style.presetId==='soft_cut')&&style.maxWordsPerCue===1
+    &&(!cue.presetOverride||cue.presetOverride===style.presetId)
+    &&getShortGapHoldUntil(cue)!==undefined;
+}
+
+export function computeCueWordSlices(cue: PresetTimedCue, validWords = getValidCueWords(cue), holdSingleWord = false): CueWordSlice[] {
   if (validWords.length === 0) return [];
+  // A one-word cue must not grow into the next measured onset just to meet
+  // a display-duration floor. Preserve its actual positive window, except for
+  // the explicit Word Cut / Soft Cut short-gap hold (a trailing no-active slice up to cue.end,
+  // which regroupCuesForPreset caps at the next onset).
+  if (validWords.length === 1) {
+    const w=validWords[0],start=Math.max(0,cue.start,w.start),end=Math.min(cue.end,w.end);
+    if(end<=start)return [];
+    const active:CueWordSlice={start,end,activeIdx:0,progressIdx:0};
+    // Display-only hold after the measured word window: same text, no active word.
+    // Hold only when regroup left provenance (shortGapHoldUntil = next measured onset), the gap is <=0.45s
+    // and the cue was not extended past that onset; never invents a hold for a final word or long silence.
+    const until=getShortGapHoldUntil(cue),holdEnd=typeof until==='number'?Math.min(cue.end,until):end;
+    return holdSingleWord&&typeof until==='number'&&until-w.end>0&&until-w.end<=0.45+1e-6&&holdEnd>end?[active,{start:end,end:holdEnd,activeIdx:-1,progressIdx:0}]:[active];
+  }
   const cueStart = Math.max(0, cue.start);
   const cueEnd = Math.max(cueStart + 0.05, cue.end);
   const slices: Array<{ start: number; end: number; activeIdx: number }> = [];
@@ -1326,7 +1750,15 @@ export function computeCueWordSlices(cue: PresetTimedCue, validWords = getValidC
 /** Index of the word after which the cue text breaks to a second line, or -1. */
 export function getCueLineBreakIndex(cue: PresetTimedCue, wordCount: number): number {
   if (!cue.text || !cue.text.includes('\\N')) return -1;
-  const line1Words = cue.text.split('\\N')[0].trim().split(/\s+/).filter(Boolean);
+  const firstLine = cue.text.split('\\N')[0].trim();
+  // A timed atom can include a dialogue marker or several display tokens.
+  // Map the requested display prefix to actual atoms before using the legacy
+  // token-count fallback. No word is split or retimed to place a line break.
+  const words=getValidCueWords(cue),key=(text:string)=>text.replace(/\s+/g,' ').trim().toUpperCase();
+  if(words.length===wordCount){
+    for(let i=0;i<words.length-1;i++)if(key(words.slice(0,i+1).map(w=>w.text).join(' '))===key(firstLine))return i;
+  }
+  const line1Words = firstLine.split(/\s+/).filter(Boolean);
   if (line1Words.length > 0 && line1Words.length < wordCount) return line1Words.length - 1;
   return -1;
 }
@@ -1392,9 +1824,69 @@ export function getEntranceOpacityAt(entrance: ResolvedCaptionStyle['entrance'],
   return Math.min(1, elapsedSinceCueStartMs / entrance.durationMs);
 }
 
+// Node >=20.19 and current Chromium provide Segmenter; keep the shared type independent
+// of the frontend's older TypeScript Intl library declarations.
+const CaptionSegmenter = (Intl as unknown as {
+  Segmenter?: new (locale: string, options: {granularity: 'grapheme'}) => {
+    segment(text: string): Iterable<{segment: string}>;
+  };
+}).Segmenter;
+const CAPTION_GRAPHEME_SEGMENTER = CaptionSegmenter ? new CaptionSegmenter('und', { granularity: 'grapheme' }) : null;
+/** Keep combining marks, Indic clusters, flags and joined emoji intact while revealing. */
+export function splitCaptionGraphemes(text: string): string[] {
+  // Older browsers degrade to a complete word, never corrupt a joined glyph.
+  return CAPTION_GRAPHEME_SEGMENTER ? Array.from(CAPTION_GRAPHEME_SEGMENTER.segment(text), part => part.segment) : text ? [text] : [];
+}
+
+/** Deterministic timed reveal. Grapheme clusters are never split into partial glyphs. */
+export function getWordRevealState(word: PresetTimedWord, time: number, reveal: CaptionReveal): { opacity: number; visibleCharacters?: number } {
+  if (reveal === 'all') return { opacity: 1 };
+  if (reveal === 'build') return { opacity: Math.max(0, Math.min(1, (time - word.start) / 0.1)) };
+  const count = splitCaptionGraphemes(word.text).length;
+  const tick = Number(time.toFixed(2));
+  const start = Number(word.start.toFixed(2));
+  if (tick < start) return { opacity: 0, visibleCharacters: 0 };
+  // ASS stores centiseconds. Use its exact reveal boundaries in the preview too,
+  // avoiding a character of drift from binary floating-point at a boundary.
+  const duration = Math.max(0.01, (word.end - word.start) * 0.8);
+  let shown = Math.min(1, count);
+  for (let i = 1; i < count; i++) {
+    if (tick >= Number((word.start + duration * i / count).toFixed(2))) shown++;
+  }
+  return { opacity: 1, visibleCharacters: shown };
+}
+
+/** Candidate lift motion uses a deterministic20ms clock shared by CSS and ASS. */
+export function getCaptionWordOffsetY(word: PresetTimedWord,time:number,style:ResolvedCaptionStyle):number {
+  const start=Number(word.start.toFixed(2)),end=Number(word.end.toFixed(2)),tick=Number(time.toFixed(2));
+  if (!style.wordLift || tick < start || tick >= end) return 0;
+  const elapsed = Math.floor((tick-start+1e-6)*50)*20;
+  const duration = Math.min(style.wordLift.durationMs,(end-start)*800);
+  if (elapsed >= duration || duration <= 0) return 0;
+  return -Number((style.wordLift.distance * Math.pow(1-elapsed/duration,2)).toFixed(3));
+}
+function canUseWordLift(words:PresetTimedWord[],style:ResolvedCaptionStyle):boolean {
+  return !!style.wordLift && words.length<=6 && !words.some(w=>w.customStyle?.effect || w.customStyle?.fontSizeMultiplier);
+}
+function getPresetCueSlices(cue:PresetTimedCue,words:PresetTimedWord[],style:ResolvedCaptionStyle):CueWordSlice[] {
+  const slices=computeCueWordSlices(cue,words,shouldHoldSingleWordThroughGap(style,cue));if(!canUseWordLift(words,style))return slices;
+  return slices.flatMap(slice=>{
+    const word=words[slice.activeIdx];if(!word)return [slice];
+    const bounds=[slice.start,slice.end];
+    for(let step=1;step<=Math.ceil(style.wordLift!.durationMs/20);step++) {
+      const t=Number((word.start+step*.02).toFixed(2));if(t>slice.start&&t<slice.end)bounds.push(t);
+    }
+    bounds.sort((a,b)=>a-b);return bounds.slice(0,-1).map((start,i)=>({...slice,start,end:bounds[i+1]}));
+  });
+}
+
 // ── Preview frame state (consumed by the React renderer) ─────────
 
 export interface PreviewWord {
+  offsetY?: number;
+  visibleCharacters?: number;
+  caretActive?: boolean;
+  opacity?: number;
   text: string;
   highlighted: boolean;
   active: boolean;
@@ -1404,7 +1896,18 @@ export interface PreviewWord {
   customStyle?: WordCustomStyle;
 }
 
+export interface CaptionCaret { x: number; y: number; width: number; height: number; color: string; }
+
 export interface PreviewFrame {
+  stampMotion?:CaptionStampMotion|CaptionEchoMotion;
+  cueMotionKind?:'stamp'|'echo'|'comic';
+  stampOrigin?:string;
+  chipLayout?:CaptionBoxLayout;
+  chipStates?:CaptionChipState[];
+  movingBoxLayout?:CaptionBoxLayout;
+  movingBoxState?:CaptionMovingBoxState|null;
+  rollingRows?: CaptionRollingRow[];
+  caret?: CaptionCaret | null;
   cueId: string;
   words: PreviewWord[];
   opacity: number;
@@ -1412,12 +1915,23 @@ export interface PreviewFrame {
   wordTiming: boolean;
   positionX?: number;
   positionY?: number;
+  positionAnchor?: 'center' | 'bottom';
 }
 
 /** Computes exactly what the exported ASS shows for `cue` at `time` (seconds, clip-local). */
 export function getPreviewFrame(cue: PresetTimedCue, time: number, style: ResolvedCaptionStyle): PreviewFrame {
   const validWords = getValidCueWords(cue);
+  const chipLayout=getCaptionChipLayout(cue,style);
+  if(chipLayout)return {cueId:cue.id,words:[{text:cue.text,highlighted:false,active:false,scale:1,breakAfter:false}],opacity:time>=cue.start&&time<cue.end?1:0,wordTiming:getValidCueWords(cue).length>0,positionX:cue.position_x,positionY:cue.position_y,positionAnchor:cue.position_anchor,chipLayout,chipStates:getCaptionChipVisuals(cue,style,time)};
+  const movingLayout=getCaptionMovingLayout(cue,style);
+  if(movingLayout)return {cueId:cue.id,words:[{text:cue.text,highlighted:false,active:false,scale:1,breakAfter:false}],opacity:time>=cue.start&&time<cue.end?1:0,wordTiming:true,positionX:cue.position_x,positionY:cue.position_y,positionAnchor:cue.position_anchor,movingBoxLayout:movingLayout,movingBoxState:getCaptionMovingBox(movingLayout.targets,time,cue.start,cue.end)};
+  const exitOpacity = getCaptionExitOpacity(cue,time,style);
   const entranceOpacity = getEntranceOpacityAt(style.entrance, (time - cue.start) * 1000);
+  if (canUseCaptionRollingRows(cue,style)) return {
+    cueId:cue.id,words:[{text:cue.text,highlighted:false,active:false,scale:1,breakAfter:false}],
+    rollingRows:getCaptionRollingRows(getCaptionRollingChunks(cue,style),time,cue.start,cue.end),
+    opacity:1,wordTiming:true,positionX:cue.position_x,positionY:cue.position_y,positionAnchor:cue.position_anchor,
+  };
 
   if (validWords.length === 0) {
     const lines = String(cue.text || '').split('\\N');
@@ -1425,20 +1939,24 @@ export function getPreviewFrame(cue: PresetTimedCue, time: number, style: Resolv
     lines.forEach((line, li) => {
       const parts = line.trim().split(/\s+/).filter(Boolean);
       parts.forEach((p, pi) =>
-        words.push({ text: p, highlighted: false, active: false, scale: 1, breakAfter: pi === parts.length - 1 && li < lines.length - 1 })
+        words.push({ text: p, customStyle:style.cueMotion==='comic'&&canUseCaptionCueMotion(cue,style)?{color:getComicTokenColor(p,pi,parts,style.textColor,style.activeColor,style.comicNumberColor)}:undefined, highlighted: false, active: false, scale: 1, breakAfter: pi === parts.length - 1 && li < lines.length - 1 })
       );
     });
     return {
       cueId: cue.id,
       words,
       opacity: entranceOpacity,
+      stampMotion: canUseCaptionCueMotion(cue,style)?getCaptionCueMotion(cue,style,time):undefined,
+      cueMotionKind:style.cueMotion,
+      stampOrigin: getCaptionCueMotionOrigin(cue,style).cssOrigin,
       wordTiming: false,
       positionX: cue.position_x,
       positionY: cue.position_y,
+      positionAnchor: cue.position_anchor,
     };
   }
 
-  const slices = computeCueWordSlices(cue, validWords);
+  const slices = computeCueWordSlices(cue, validWords, shouldHoldSingleWordThroughGap(style, cue));
   const slice = slices.find((s) => time >= s.start && time < s.end) || (time >= cue.end ? slices[slices.length - 1] : null) || null;
   const states = getWordVisualStates(slice, validWords.length, style.highlight);
   const breakIdx = getCueLineBreakIndex(cue, validWords.length);
@@ -1449,19 +1967,147 @@ export function getPreviewFrame(cue: PresetTimedCue, time: number, style: Resolv
 
   return {
     cueId: cue.id,
+    stampMotion: canUseCaptionCueMotion(cue,style)?getCaptionCueMotion(cue,style,time):undefined,
+    cueMotionKind:style.cueMotion,
+    stampOrigin: getCaptionCueMotionOrigin(cue,style).cssOrigin,
+    caret: getCaptionCaret(cue, time, style),
     words: validWords.map((w, i) => ({
       text: w.text,
+      ...getWordRevealState(w, time, style.reveal),
+      caretActive: !!style.caretColor && i === Math.max(0, validWords.reduce((last, word, index) => time >= word.start ? index : last, 0)),
       highlighted: states[i].highlighted,
       active: states[i].active,
+      offsetY: canUseWordLift(validWords,style) ? getCaptionWordOffsetY(w,time,style) : 0,
       scale: states[i].active ? getActiveWordScaleAt(timing, elapsed) : 1,
       breakAfter: i === breakIdx,
-      customStyle: w.customStyle,
+      customStyle: style.cueMotion==='comic'?{...w.customStyle,color:w.customStyle?.color??getComicTokenColor(w.text,i,validWords.map(w=>w.text),style.textColor,style.activeColor,style.comicNumberColor)}:w.customStyle,
     })),
-    opacity: isFirstSlice ? entranceOpacity : 1,
+    opacity: (isFirstSlice ? entranceOpacity : 1)*exitOpacity,
     wordTiming: true,
     positionX: cue.position_x,
     positionY: cue.position_y,
+      positionAnchor: cue.position_anchor,
   };
+}
+
+export function getCaptionChipLayout(cue:PresetTimedCue,style:ResolvedCaptionStyle):CaptionBoxLayout|null{
+ if(!style.chips||style.fontFamily!=='Poppins'||!style.bold||style.wordAnimation.type!=='none'||style.box)return null;
+ const valid=getValidCueWords(cue);
+ const words=valid.length?valid:String(cue.text).replace(/\\N/g,' ').split(/\s+/).filter(Boolean).map(text=>({text,start:cue.start,end:cue.end}));
+ if(!words.length||words.length>15||valid.some(w=>w.customStyle))return null;
+ const align=[1,4,7].includes(style.alignment)?'left':[3,6,9].includes(style.alignment)?'right':'center';
+ return layoutCaptionMovingBox(words,getCueLineBreakIndex(cue,words.length),style.fontSize,style.letterSpacing,align,style.chips.paddingX,style.chips.paddingY,{advances:POPPINS_BOLD_ADVANCES,emRatio:1000/1762,chipGap:style.chips.gap});
+}
+export function getCaptionChipVisuals(cue:PresetTimedCue,style:ResolvedCaptionStyle,time:number):CaptionChipState[]{
+ const valid=getValidCueWords(cue);
+ return valid.length?getCaptionChipStates(valid,time,cue.start,cue.end,style.chips?.rest,style.chips?.active):
+ (getCaptionChipLayout(cue,style)?.targets??[]).map(()=>({active:0,scale:1,offsetY:0,color:style.chips?.rest??'#FFFFFF'}));
+}
+export function getCaptionMovingLayout(cue:PresetTimedCue,style:ResolvedCaptionStyle):CaptionBoxLayout|null{
+  if(!style.movingBox||style.fontFamily!=='Montserrat'||style.fontWeight!==800||style.wordAnimation.type!=='none'||style.box)return null;
+  const words=getValidCueWords(cue);if(!words.length||words.length>15||words.some(w=>w.customStyle))return null;
+  const align=[1,4,7].includes(style.alignment)?'left':[3,6,9].includes(style.alignment)?'right':'center';
+  return layoutCaptionMovingBox(words,getCueLineBreakIndex(cue,words.length),style.fontSize,style.letterSpacing,align,style.movingBox.paddingX,style.movingBox.paddingY);
+}
+export function getCaptionMovingOrigin(cue:Pick<PresetTimedCue,'position_x'|'position_y'|'position_anchor'>,style:ResolvedCaptionStyle,layout:CaptionBoxLayout){
+ const manual=cue.position_x!==undefined||cue.position_y!==undefined;
+ const x=cue.position_x!==undefined?cue.position_x*style.playResX-layout.width/2:manual?(style.playResX-layout.width)/2:
+ [1,4,7].includes(style.alignment)?style.marginL:[3,6,9].includes(style.alignment)?style.playResX-style.marginR-layout.width:(style.marginL+style.playResX-style.marginR-layout.width)/2;
+ const y=cue.position_y!==undefined?cue.position_y*style.playResY-layout.height*(cue.position_anchor==='center'?.5:1):
+ style.alignment>=7?style.marginV:style.alignment>=4?(style.playResY-layout.height)/2:style.playResY-style.marginV-layout.height;
+ return {x,y};
+}
+/** ASS rounded-rectangle drawing shared geometry; quarter-arc cubic approximation. */
+export function captionRoundedRectPath(width:number,height:number,radius:number):string{
+ const w=Math.max(0,width),h=Math.max(0,height),r=Math.max(0,Math.min(radius,w/2,h/2)),k=r*.55228475;
+ const n=(v:number)=>Number(v.toFixed(3));
+ return `m ${n(r)} 0 l ${n(w-r)} 0 b ${n(w-r+k)} 0 ${n(w)} ${n(r-k)} ${n(w)} ${n(r)} l ${n(w)} ${n(h-r)} b ${n(w)} ${n(h-r+k)} ${n(w-r+k)} ${n(h)} ${n(w-r)} ${n(h)} l ${n(r)} ${n(h)} b ${n(r-k)} ${n(h)} 0 ${n(h-r+k)} 0 ${n(h-r)} l 0 ${n(r)} b 0 ${n(r-k)} ${n(r-k)} 0 ${n(r)} 0`;
+}
+
+/** Candidate closing fade. Segment-only text remains static without fabricated word timing. */
+export function getCaptionExitOpacity(cue:PresetTimedCue,time:number,style:ResolvedCaptionStyle):number{
+  if(!style.exitFadeMs||!getValidCueWords(cue).length)return 1;
+  const duration=Math.min(style.exitFadeMs/1000,(cue.end-cue.start)/2);
+  if(duration<=0)return 1;
+  return Math.max(0,Math.min(1,(cue.end-Number(time.toFixed(2)))/duration));
+}
+export function getCaptionBackdropGeometry(cue:Pick<PresetTimedCue,'position_x'|'position_y'|'position_anchor'>,style:ResolvedCaptionStyle,lineCount:number){
+  const lines=Math.max(1,Math.min(2,lineCount)),h=style.fontSize*lines;
+  const x=cue.position_x!==undefined?cue.position_x*style.playResX:(style.marginL+style.playResX-style.marginR)/2;
+  const y=cue.position_y!==undefined?cue.position_y*style.playResY-(cue.position_anchor==='center'?0:h/2):
+    style.alignment>=7?style.marginV+h/2:style.alignment>=4?style.playResY/2:style.playResY-style.marginV-h/2;
+  return {x,y,width:Math.max(1,style.playResX-(style.backdropBand?.insetX??0)*2),height:h+(style.backdropBand?.paddingY??0)*2};
+}
+
+/** Independent phrase chunking within an original cue, never across metadata boundaries.
+ * Parameters remain candidates, not inferred exact reference grouping. */
+export function getCaptionRollingChunks(cue:PresetTimedCue,style?:Pick<ResolvedCaptionStyle,'maxWordsPerCue'|'maxCharsPerLine'>):CaptionRowChunk[] {
+  const maxWords=Math.max(1,Math.min(2,Math.floor((style?.maxWordsPerCue??4)/2)));
+  const maxChars=style?.maxCharsPerLine??10;
+  const words=getValidCueWords(cue).filter(w=>w.end>cue.start&&w.start<cue.end);
+  const chunks:CaptionRowChunk[]=[];
+  let parts:string[]=[]; let start=cue.start; let end=cue.start;
+  const flush=()=>{if(parts.length)chunks.push({id:`${cue.id}:row${chunks.length}`,text:parts.join(' '),start,end});parts=[];};
+  for(const w of words){
+    if(parts.length&&(parts.length>=maxWords||[...parts,w.text].join(' ').length>maxChars))flush();
+    if(!parts.length)start=Math.max(cue.start,w.start);
+    parts.push(w.text);end=Math.min(cue.end,w.end);
+  }flush();return chunks;
+}
+export function canUseCaptionRollingRows(cue:PresetTimedCue,style:ResolvedCaptionStyle):boolean {
+  const words=getValidCueWords(cue);
+  return !!style.rollingRows&&!style.box&&!style.activeWordBox&&style.maxLines===2&&style.maxWordsPerCue>=2&&style.wordAnimation.type==='none'&&words.length>0&&words.length<=120&&!words.some(w=>w.customStyle);
+}
+/** Layout shared by the special row renderer and ASS path. Row anchors are bottom-center. */
+export function getCaptionRollingGeometry(cue:Pick<PresetTimedCue,'position_x'|'position_y'|'position_anchor'>,style:ResolvedCaptionStyle){
+  const height=style.fontSize*2,width=style.fontSize*5;
+  const manual=cue.position_x!==undefined||cue.position_y!==undefined;
+  const centerX=cue.position_x!==undefined?cue.position_x*style.playResX:manual?style.playResX/2:
+    [1,4,7].includes(style.alignment)?style.marginL+width/2:
+    [3,6,9].includes(style.alignment)?style.playResX-style.marginR-width/2:(style.marginL+style.playResX-style.marginR)/2;
+  const bottomY=cue.position_y!==undefined?cue.position_y*style.playResY+(cue.position_anchor==='center'?height/2:0):
+    style.alignment>=7?style.marginV+height:style.alignment>=4?style.playResY/2+height/2:style.playResY-style.marginV;
+  return {height,width,centerX,bottomY,lineHeight:style.fontSize,stagger:style.fontSize*.7};
+}
+
+/** Existing per-word reveal completion. The reference typing-rate model is not yet qualified. */
+function getCaptionCharacterCompletionTime(words:PresetTimedWord[]):number {
+  return Math.max(...words.map(word=>{
+    const count=Math.max(1,splitCaptionGraphemes(word.text).length);
+    return Number((word.start+Math.max(.01,(word.end-word.start)*.8)*(count-1)/count).toFixed(2));
+  }));
+}
+
+/** One monospaced caret position in canvas units, shared by preview and ASS.
+ * Text retains its full line width while glyphs reveal. No caret for unqualified fonts,
+ * segment timing, proportional custom scaling or words whose custom case changes width. */
+export function getCaptionCaret(cue: PresetTimedCue, time: number, style: ResolvedCaptionStyle): CaptionCaret | null {
+  if (!style.caretColor || style.reveal !== 'character' || style.fontFamily !== 'JetBrains Mono') return null;
+  const words = getValidCueWords(cue);
+  if (!words.length || words.some(w => w.customStyle?.fontSizeMultiplier || w.customStyle?.uppercase || /[^\x20-\x7E]/.test(w.text))) return null;
+  if(!isCaptionCaretVisible(time,getCaptionCharacterCompletionTime(words)))return null;
+  const breakIdx = getCueLineBreakIndex(cue, words.length);
+  const lines = breakIdx >= 0 ? [words.slice(0, breakIdx + 1), words.slice(breakIdx + 1)] : [words];
+  let index = 0;
+  for (let i = 0; i < words.length; i++) if (time >= words[i].start) index = i;
+  const lineIdx = breakIdx >= 0 && index > breakIdx ? 1 : 0;
+  const line = lines[lineIdx];
+  const localIndex = index - (lineIdx ? breakIdx + 1 : 0);
+  const advance = style.fontSize * FONT_EM_PER_ASS_SIZE['JetBrains Mono'] * 0.6 + style.letterSpacing;
+  const lineChars = line.reduce((n,w) => n + splitCaptionGraphemes(w.text).length, 0) + line.length - 1;
+  const totalWidth = lineChars * advance;
+  const align = cue.position_x !== undefined || cue.position_y !== undefined ? 2 : style.alignment;
+  const leftAligned = align === 1 || align === 4 || align === 7;
+  const rightAligned = align === 3 || align === 6 || align === 9;
+  const centerX = cue.position_x !== undefined ? Math.max(.08, Math.min(.92,cue.position_x)) * style.playResX : (style.marginL + style.playResX - style.marginR) / 2;
+  const left = leftAligned ? style.marginL : rightAligned ? style.playResX - style.marginR - totalWidth : centerX - totalWidth / 2;
+  const blockHeight = lines.length * style.fontSize;
+  const topAligned = align >= 7;
+  const middleAligned = align >= 4 && align <= 6;
+  const top = cue.position_y !== undefined ? Math.max(.08, Math.min(.92,cue.position_y)) * style.playResY - blockHeight*(cue.position_anchor==='center'?.5:1) : topAligned ? style.marginV : middleAligned ? (style.playResY - blockHeight)/2 : style.playResY - style.marginV - blockHeight;
+  const before = line.slice(0,localIndex).reduce((n,w) => n + splitCaptionGraphemes(w.text).length + 1, 0);
+  const shown = getWordRevealState(words[index],time,style.reveal).visibleCharacters ?? 0;
+  return { x: left + (before + shown) * advance, y: top + lineIdx * style.fontSize + style.fontSize * (0.30 + (FONT_PREVIEW_BASELINE_SHIFT['JetBrains Mono'] ?? 0)), width: advance * 0.72, height: style.fontSize * .54, color: style.caretColor };
 }
 
 // ── Preview CSS mapping (ASS units → CSS px) ─────────────────────
@@ -1519,19 +2165,23 @@ export function getPreviewCss(style: ResolvedCaptionStyle, scale: number): Previ
     container.transform = 'translateY(-50%)';
   }
 
-  const shadow =
-    style.shadowDepth > 0 && style.shadowOpacity > 0
+  // Layered glyph copies are painted independently by CaptionPresetRenderer,
+  // otherwise CSS text-shadow covers the front outline differently from libass.
+  const shadow = style.shadowLayers?.length ? 'none' : style.shadowDepth > 0 && style.shadowOpacity > 0
       ? `${px(style.shadowDepth)} ${px(style.shadowDepth)} 0 ${hexToRgba(style.shadowColor, style.shadowOpacity)}`
       : 'none';
 
   const line: PreviewCss = {
     display: 'block',
+    position: 'relative',
+    top: px(style.fontSize * (FONT_PREVIEW_BASELINE_SHIFT[style.fontFamily] ?? 0)),
     fontFamily: FONT_CSS_STACK[style.fontFamily],
     // Arial Black is a single heavy face; libass gets Bold=0 for it so no faux-bold is synthesized.
-    fontWeight: style.fontFamily === 'Arial Black' ? 900 : style.bold ? 700 : 400,
+    fontWeight: style.fontWeight ?? (style.fontFamily === 'Arial Black' ? 900 : style.bold ? 700 : 400),
     fontSize: px(fontSize),
     lineHeight: px(style.fontSize),
     letterSpacing: style.letterSpacing ? px(style.letterSpacing) : 'normal',
+    ...(style.wordSpacing?{wordSpacing:px(style.wordSpacing)}:{}),
     whiteSpace: 'pre-wrap',
     color: style.textColor,
   };
@@ -1544,7 +2194,12 @@ export function getPreviewCss(style: ResolvedCaptionStyle, scale: number): Previ
     const baseColor = cs?.color || (w.highlighted ? (style.activeWordBox ? style.textColor : style.activeColor) : style.textColor);
     const css: PreviewCss = {
       color: baseColor,
+      // Pin the em size on glyph spans too. Generic monospace inheritance may rescale nested spans.
+      fontSize: px(fontSize),
+      opacity: w.opacity ?? 1,
+      ...(w.visibleCharacters !== undefined ? { clipPath: `inset(-100% ${100 * (1 - w.visibleCharacters / Math.max(1, splitCaptionGraphemes(w.text).length))}% -100% -100%)` } : {}),
       textShadow: shadow,
+      ...(style.comicHalo?{filter:`drop-shadow(0 0 ${px(8)} rgba(255,255,255,.65))`}:{}),
     };
     if (!style.box) Object.assign(css, strokeFor(style.outlineColor, style.outlineWidth));
     if (w.active && style.activeWordBox) {
@@ -1554,9 +2209,17 @@ export function getPreviewCss(style: ResolvedCaptionStyle, scale: number): Previ
     const fontMultiplier = typeof cs?.fontSizeMultiplier === 'number' && cs.fontSizeMultiplier > 0 ? cs.fontSizeMultiplier : 1;
     const effectiveScale = w.scale * fontMultiplier;
     css.display = 'inline-block';
-    css.transform = `scale(${effectiveScale.toFixed(3)})`;
+    css.transform = `${w.offsetY ? `translateY(${px(w.offsetY)}) ` : ''}scale(${effectiveScale.toFixed(3)})`;
     css.transformOrigin = 'center bottom';
-    css.transition = 'transform 0.08s ease-out, color 0.1s ease';
+    // libass scales the glyph advance too. Transform-only scaling leaves the
+    // original inline width, letting Compact Creator's held word cover its peer.
+    // CSS zoom participates in inline layout and scales outline/shadow together.
+    // Keep this measured correction scoped until other pop families qualify.
+    if (style.presetId === 'compact_creator') {
+      css.zoom = Number(effectiveScale.toFixed(3));
+      css.transform = w.offsetY ? `translateY(${px(w.offsetY / effectiveScale)})` : 'none';
+    }
+    css.transition = style.cueMotion || style.presetId === 'compact_creator' ? 'none' : style.reveal === 'all' ? 'transform 0.08s ease-out, color 0.1s ease' : 'none';
     if (cs?.uppercase) {
       css.textTransform = 'uppercase';
     }
@@ -1633,7 +2296,8 @@ export function buildPresetAssStyleLine(style: ResolvedCaptionStyle, styleName =
   const bold = style.bold || style.fontFamily === 'Arial Black' ? 1 : 0;
   return [
     `Style: ${styleName}`,
-    style.fontFamily,
+    // ASS style Bold is boolean. Use the exact semibold face name, not faux bold700.
+    style.fontFamily === 'Figtree' ? 'Figtree SemiBold' : style.fontFamily==='Montserrat'&&style.fontWeight===800?'Montserrat ExtraBold':style.fontFamily,
     style.fontSize,
     primary,
     secondary,
@@ -1658,8 +2322,176 @@ export function buildPresetAssStyleLine(style: ResolvedCaptionStyle, styleName =
   ].join(',');
 }
 
-/** Builds the Dialogue lines for one cue under a preset (supporting cue-level preset overrides and token custom styles). */
+/** Independent glyph-shadow passes keep multiple hard vertical shadows out of the fill. */
 export function buildPresetCueEvents(cue: PresetTimedCue, baseStyle: ResolvedCaptionStyle, fallbackStyleName = 'Default'): string[] {
+  const aspect = baseStyle.playResX === baseStyle.playResY ? '1:1' : baseStyle.playResX > baseStyle.playResY ? '16:9' : '9:16';
+  const style = cue.presetOverride && isRenderablePresetId(cue.presetOverride)
+    ? resolveCaptionPreset(cue.presetOverride, cue.styleOverrides, aspect) : baseStyle;
+  if(style.cueMotion==='comic'&&cue.words?.length){const texts=cue.words.map(w=>w.text);cue={...cue,words:cue.words.map((w,i)=>({...w,customStyle:{...w.customStyle,color:w.customStyle?.color??getComicTokenColor(w.text,i,texts,style.textColor,style.activeColor,style.comicNumberColor)}}))};}
+  if(canUseCaptionCueMotion(cue,style))return buildCaptionCueMotionEvents(cue,style,cue.presetOverride?`Style_${cue.presetOverride}`:fallbackStyleName);
+  const chipLayout=getCaptionChipLayout(cue,style);
+  if(chipLayout)return buildCaptionChipEvents(cue,style,chipLayout,cue.presetOverride?`Style_${cue.presetOverride}`:fallbackStyleName);
+  const movingLayout=getCaptionMovingLayout(cue,style);
+  if(movingLayout)return buildCaptionMovingEvents(cue,style,movingLayout,cue.presetOverride?`Style_${cue.presetOverride}`:fallbackStyleName);
+  if(canUseCaptionRollingRows(cue,style))return buildCaptionRollingEvents(cue,style,cue.presetOverride?`Style_${cue.presetOverride}`:fallbackStyleName);
+  const events = buildPresetCueEventsBare(cue, baseStyle, fallbackStyleName).map(event=>{
+    if(!style.wordSpacing)return event;const fields=event.split(',');return fields.slice(0,9).join(',')+','+fields.slice(9).join(',').split(/(\{[^}]*\})/g).map((part,i)=>i%2?part:part.replace(/ /g,getCaptionWordSpace(style))).join('');
+  });
+  const band=style.backdropBand;
+  const background=band?buildCaptionBackdropEvents(cue,style):[];
+  if (!style.shadowLayers?.length) return [...background,...events];
+  return [...background,...events.flatMap(event => {
+    const fields = event.split(',');
+    const x = [1,4,7].includes(style.alignment) ? style.marginL : [3,6,9].includes(style.alignment) ? style.playResX-style.marginR : (style.marginL+style.playResX-style.marginR)/2;
+    const y = style.alignment >= 7 ? style.marginV : style.alignment >= 4 ? style.playResY/2 : style.playResY-style.marginV;
+    // Positioned layers opt out of libass collision-avoidance between duplicate glyph passes.
+    const originalText = fields.slice(9).join(',');
+    const text = /\\pos\(/.test(originalText) ? originalText : `{\\pos(${x},${y})}` + originalText; const header = fields.slice(0,9).join(',') + ',';
+    return [...style.shadowLayers!.map(l => {
+      const alpha = Math.round((1-l.opacity)*255).toString(16).padStart(2,'0').toUpperCase();
+      const ink = text.replace(/\\(?:1?c|3c)&H[0-9A-F]+&/gi, '').replace(/\\bord[\d.]+/g,'');
+      const shifted = ink.replace(/\\pos\(([-\d.]+),([-\d.]+)\)/g,(_m,x,y)=>`\\pos(${Number(x)+(l.x??0)},${Number(y)+l.y})`);
+      return header + `{\\1c${hexToAssColor(l.color)}\\alpha&H${alpha}&\\bord0\\shad0}` + shifted;
+    }), (header + text).replace('Dialogue: 0,','Dialogue: 1,')];
+  })];
+}
+
+
+/** Simple transparent defaults, not inferred semantic/AI emphasis. Explicit colors win. */
+export function getComicTokenColor(text:string,index:number,words:string[],base='#FFFFFF',accent='#20FF35',number='#F5FF00'):string {
+ if(/\d/.test(text))return number;
+ const picks=words.map((w,i)=>({w,i})).filter(({w})=>w.replace(/[^A-Za-z]/g,'').length>=4);const last=picks[picks.length-1]?.i;
+ // Single-word cues still need the preset accent. Short connector words keep
+ // the base color; substantial words use the accent, including when alone.
+ return index===last?accent:base;
+}
+function getCaptionWordSpace(style:ResolvedCaptionStyle):string{return style.wordSpacing?`{\\fsp${style.letterSpacing+style.wordSpacing}} {\\fsp${style.letterSpacing}}`:' ';}
+function getCaptionCueMotion(cue:PresetTimedCue,style:ResolvedCaptionStyle,time:number):CaptionStampMotion|CaptionEchoMotion {
+ if(style.cueMotion==='comic')return getCaptionComicMotion(cue.start,cue.end,time);
+ return style.cueMotion==='echo'?getCaptionEchoMotion(cue.start,cue.end,time):getCaptionStampMotion(cue.start,cue.end,time);
+}
+function canUseCaptionCueMotion(cue:PresetTimedCue,style:ResolvedCaptionStyle):boolean {
+ return !!style.cueMotion&&[2,5,8].includes(style.alignment)&&style.wordAnimation.type==='none'&&style.reveal==='all'&&!style.box&&!style.activeWordBox&&!getValidCueWords(cue).some(w=>w.customStyle&&(style.cueMotion!=='comic'||Object.keys(w.customStyle).some(k=>k!=='color')));
+}
+function getCaptionCueMotionOrigin(cue:PresetTimedCue,style:ResolvedCaptionStyle):{x:number;y:number;alignment:number;cssOrigin:string}{
+ const manual=cue.position_x!==undefined||cue.position_y!==undefined;
+ const alignment=manual?(cue.position_anchor==='center'?5:2):style.alignment;
+ const x=manual?Math.max(.08,Math.min(.92,cue.position_x??.5))*style.playResX:(style.marginL+style.playResX-style.marginR)/2;
+ const defaultY=style.alignment>=7?style.marginV:style.alignment>=4?style.playResY/2:style.playResY-style.marginV;
+ const y=manual?Math.max(.08,Math.min(.92,cue.position_y??defaultY/style.playResY))*style.playResY:defaultY;
+ return {x,y,alignment,cssOrigin:alignment>=7?'center top':alignment>=4?'center center':'center bottom'};
+}
+function buildCaptionCueMotionEvents(cue:PresetTimedCue,style:ResolvedCaptionStyle,styleName:string):string[]{
+ if(!Number.isFinite(cue.start)||!Number.isFinite(cue.end)||cue.end<=cue.start)return [];
+ const {x,y,alignment}=getCaptionCueMotionOrigin(cue,style);
+ const times=new Set([Number(cue.start.toFixed(2)),Number(cue.end.toFixed(2))]);
+ const step=style.cueMotion==='comic'?.01:.02,count=style.cueMotion==='comic'?16:style.cueMotion==='echo'?13:12;
+ for(let i=1;i<=count;i++){const t=Number((cue.start+i*step).toFixed(2));if(t<cue.end)times.add(t);}
+ const sorted=[...times].sort((a,b)=>a-b),out:string[]=[];
+ for(let i=0;i<sorted.length-1;i++){
+  const start=sorted[i],end=sorted[i+1];if(end<=start)continue;
+  const m=getCaptionCueMotion(cue,style,start);
+  const passes=[...(style.comicHalo?[{x:0,y:0,color:'#FFFFFF',opacity:.55,layer:-1}]:[]),...(style.shadowLayers??[]).map(l=>({x:l.x??0,y:l.y,color:l.color,opacity:l.opacity,layer:0})),{x:0,y:0,color:style.textColor,opacity:1,layer:1}];
+  for(const p of passes){
+   const layerOpacity=p.layer?1:('layerOpacity' in m?m.layerOpacity:1);
+   const offsetX='offsetX' in m?m.offsetX:0;
+   const alpha=Math.round((1-m.opacity*p.opacity*layerOpacity)*255).toString(16).padStart(2,'0').toUpperCase();
+   const tags=String.raw`{\an${alignment}\pos(${(x+offsetX+p.x*m.scale).toFixed(3)},${(y+p.y*m.scale).toFixed(3)})\org(${(x+offsetX).toFixed(3)},${y.toFixed(3)})\frz${-m.rotation}\fscx${m.scale*100}\fscy${m.scale*100}\alpha&H${alpha}&\c${hexToAssColor(p.color)}\bord${p.layer===-1?style.outlineWidth+3:p.layer?style.outlineWidth:0}\shad${p.layer?style.shadowDepth:0}${p.layer===-1?'\\blur8\\3c&HFFFFFF&':''}}`;
+   const ink=style.cueMotion==='comic'?getPreviewFrame(cue,start+.000001,style).words.map((w,i,ws)=>`${i?(ws[i-1].breakAfter?'\\N':getCaptionWordSpace(style)):''}${p.layer===1?`{\\c${hexToAssColor(w.customStyle?.color??style.textColor)}}`:''}${escapeAssText(w.text)}`).join(''):cue.text.split('\\N').map(escapeAssText).join('\\N');
+   out.push(`Dialogue: ${Math.max(0,p.layer)},${formatAssTimestamp(start)},${formatAssTimestamp(end)},${styleName},,0,0,0,,${tags}${ink}`);
+  }
+ }
+ return out;
+}
+
+function buildCaptionChipEvents(cue:PresetTimedCue,style:ResolvedCaptionStyle,layout:CaptionBoxLayout,styleName:string):string[]{
+ const origin=getCaptionMovingOrigin(cue,style,layout),events:string[]=[];
+ const times=new Set<number>([cue.start,cue.end]);
+ for(const word of getValidCueWords(cue))for(const anchor of[word.start,word.end-.16])for(let i=0;i<=8;i++){
+  const t=Number((anchor+i*.02).toFixed(2));if(t>cue.start&&t<cue.end)times.add(t);
+ }
+ const sorted=[...times].sort((a,b)=>a-b);
+ sorted.slice(0,-1).forEach((start,i)=>{
+  const end=sorted[i+1];if(formatAssTimestamp(start)===formatAssTimestamp(end))return;
+  const states=getCaptionChipVisuals(cue,style,start);
+  const dialogue=(layer:number,text:string)=>`Dialogue: ${layer},${formatAssTimestamp(start)},${formatAssTimestamp(end)},${styleName},,0,0,0,,${text}`;
+  layout.targets.forEach((target,index)=>{
+   const state=states[index],w=target.width*state.scale,h=target.height*state.scale;
+   const x=origin.x+target.x-w/2,y=origin.y+target.y+state.offsetY-h/2;
+   events.push(dialogue(0,String.raw`{\an7\pos(${x.toFixed(3)},${y.toFixed(3)})\bord0\shad0\c${hexToAssColor(state.color)}\p1}${captionRoundedRectPath(w,h,style.chips!.radius*state.scale)}{\p0}`));
+   for(const g of layout.glyphs.filter(g=>g.wordIndex===index)){
+    const gx=origin.x+target.x+(g.x-target.x)*state.scale;
+    const gy=origin.y+target.y+state.offsetY+((g.line+1)*layout.lineHeight-target.y)*state.scale;
+    events.push(dialogue(1,String.raw`{\an1\pos(${gx.toFixed(3)},${gy.toFixed(3)})\fscx${(state.scale*100).toFixed(3)}\fscy${(state.scale*100).toFixed(3)}\bord0\shad0}${escapeAssText(g.text)}`));
+   }
+  });
+ });return events;
+}
+
+function buildCaptionMovingEvents(cue:PresetTimedCue,style:ResolvedCaptionStyle,layout:CaptionBoxLayout,styleName:string):string[]{
+ const origin=getCaptionMovingOrigin(cue,style,layout),events:string[]=[];
+ const dialogue=(layer:number,start:number,end:number,text:string)=>`Dialogue: ${layer},${formatAssTimestamp(start)},${formatAssTimestamp(end)},${styleName},,0,0,0,,${text}`;
+ for(const g of layout.glyphs){
+  const x=origin.x+g.x,y=origin.y+(g.line+1)*layout.lineHeight;
+  events.push(dialogue(1,cue.start,cue.end,String.raw`{\an1\pos(${x.toFixed(3)},${y.toFixed(3)})\bord0\shad0}${escapeAssText(g.text)}`));
+ }
+ const boundaries=new Set<number>([cue.start,cue.end]);
+ for(const target of layout.targets)for(let i=0;i<=6;i++){const t=Number((target.start+i*.02).toFixed(2));if(t>cue.start&&t<cue.end)boundaries.add(t);}
+ const times=[...boundaries].sort((a,b)=>a-b);
+ times.slice(0,-1).forEach((start,i)=>{
+  const end=times[i+1],state=getCaptionMovingBox(layout.targets,start,cue.start,cue.end);
+  if(!state||state.scale<=0||formatAssTimestamp(start)===formatAssTimestamp(end))return;
+  const w=state.width*state.scale,h=state.height*state.scale;
+  const x=origin.x+state.x-w/2,y=origin.y+state.y-h/2;
+  events.push(dialogue(0,start,end,String.raw`{\an7\pos(${x.toFixed(3)},${y.toFixed(3)})\bord0\shad0\c${hexToAssColor(style.movingBox!.color)}\p1}${captionRoundedRectPath(w,h,style.movingBox!.radius*state.scale)}{\p0}`));
+ });return events;
+}
+
+function buildCaptionBackdropEvents(cue:PresetTimedCue,style:ResolvedCaptionStyle):string[]{
+  const band=style.backdropBand!;
+  const g=getCaptionBackdropGeometry(cue,style,String(cue.text).split('\\N').length);
+  const times=new Set<number>([cue.start,cue.end]);
+  if(style.exitFadeMs&&getValidCueWords(cue).length){
+    const duration=Math.min(style.exitFadeMs/1000,(cue.end-cue.start)/2);
+    for(let i=0;i<=8;i++)times.add(Number((cue.end-duration+duration*i/8).toFixed(2)));
+  }
+  const sorted=[...times].filter(t=>t>=cue.start&&t<=cue.end).sort((a,b)=>a-b);
+  return sorted.slice(0,-1).flatMap((start,i)=>{
+    const end=sorted[i+1];if(formatAssTimestamp(start)===formatAssTimestamp(end))return [];
+    const alpha=Math.round((1-band.opacity*getCaptionExitOpacity(cue,start,style))*255).toString(16).padStart(2,'0').toUpperCase();
+    const x=(g.x-g.width/2).toFixed(3),y=(g.y-g.height/2).toFixed(3);
+    const text=String.raw`{\an7\pos(${x},${y})\bord0\shad0\alpha&H${alpha}&\c${hexToAssColor(band.color)}\p1}m 0 0 l ${g.width} 0 l ${g.width} ${g.height} l 0 ${g.height}{\p0}`;
+    return [`Dialogue: -1,${formatAssTimestamp(start)},${formatAssTimestamp(end)},Default,,0,0,0,,${text}`];
+  });
+}
+
+/** Quantized seekable20ms motion for preview/export agreement. Explicit positions avoid
+ * libass collision relocation of row and glyph-shadow passes. */
+function buildCaptionRollingEvents(cue:PresetTimedCue,style:ResolvedCaptionStyle,styleName:string):string[]{
+  const chunks=getCaptionRollingChunks(cue,style),g=getCaptionRollingGeometry(cue,style);
+  const boundaries=new Set<number>([cue.start,cue.end]);
+  for(const c of chunks.slice(2))for(let step=0;step<=8;step++){
+    const t=Number((c.start+step*.02).toFixed(2));if(t>cue.start&&t<cue.end)boundaries.add(t);
+  }
+  const times=[...boundaries].sort((a,b)=>a-b),events:string[]=[];
+  times.slice(0,-1).forEach((start,i)=>{
+    const end=times[i+1];if(formatAssTimestamp(start)===formatAssTimestamp(end))return;
+    const rows=getCaptionRollingRows(chunks,start,cue.start,cue.end);
+    for(const row of rows){
+      if(row.opacity<=0)continue;
+      const x=g.centerX+(row.row===0?-g.stagger:g.stagger),y=g.bottomY-(row.row===0?g.lineHeight:0)+row.offsetY;
+      const passes=[...(style.shadowLayers??[]).map(l=>({x:x+(l.x??0),y:y+l.y,color:l.color,opacity:row.opacity*l.opacity,layer:0})),{x,y,color:style.textColor,opacity:row.opacity,layer:1}];
+      for(const p of passes){
+        const alpha=Math.round((1-p.opacity)*255).toString(16).padStart(2,'0').toUpperCase();
+        const tags=String.raw`{\an2\pos(${p.x.toFixed(3)},${p.y.toFixed(3)})\alpha&H${alpha}&\c${hexToAssColor(p.color)}\bord${p.layer?style.outlineWidth:0}\shad${p.layer?style.shadowDepth:0}}`;
+        events.push(`Dialogue: ${p.layer},${formatAssTimestamp(start)},${formatAssTimestamp(end)},${styleName},,0,0,0,,${tags}${escapeAssText(row.text)}`);
+      }
+    }
+  });return events;
+}
+
+/** Builds the Dialogue lines for one cue under a preset (supporting cue-level preset overrides and token custom styles). */
+function buildPresetCueEventsBare(cue: PresetTimedCue, baseStyle: ResolvedCaptionStyle, fallbackStyleName = 'Default'): string[] {
   const hasCuePreset = Boolean(cue.presetOverride && isRenderablePresetId(cue.presetOverride));
   const aspect = baseStyle.playResX === baseStyle.playResY ? '1:1' : baseStyle.playResX > baseStyle.playResY ? '16:9' : '9:16';
   const style = hasCuePreset
@@ -1689,7 +2521,7 @@ export function buildPresetCueEvents(cue: PresetTimedCue, baseStyle: ResolvedCap
     const effY = Math.max(0.08, Math.min(0.92, cue.position_y ?? defaultY));
     const px = Math.round(effX * style.playResX);
     const py = Math.round(effY * style.playResY);
-    posTag = `{\\pos(${px},${py})}`;
+    posTag = `{${cue.position_anchor === 'center' ? '\\an5' : cue.position_anchor === 'bottom' ? '\\an2' : ''}\\pos(${px},${py})}`;
   }
 
   // Segment timing / no usable words: static text with preset typography, no fake highlight.
@@ -1703,8 +2535,83 @@ export function buildPresetCueEvents(cue: PresetTimedCue, baseStyle: ResolvedCap
     return [dialogue(cue.start, cue.end, `${posTag}${fade}${text}`)];
   }
 
-  const slices = computeCueWordSlices(cue, validWords);
+  if (style.reveal !== 'all') {
+    const words = getValidCueWords(cue);
+    const breakIdx = getCueLineBreakIndex(cue, words.length);
+    const boundaries = new Set<number>([cue.start, cue.end]);
+    for (const w of words) {
+      if (w.start > cue.start && w.start < cue.end) boundaries.add(w.start);
+      const steps = style.reveal === 'character' ? Math.max(1, splitCaptionGraphemes(w.text).length) : 5;
+      const duration = style.reveal === 'character' ? (w.end - w.start) * 0.8 : 0.1;
+      for (let i = 1; i <= steps; i++) {
+        const t = w.start + duration * i / steps;
+        if (t > cue.start && t < cue.end) boundaries.add(t);
+      }
+    }
+    if(style.caretColor&&style.reveal==='character'&&style.fontFamily==='JetBrains Mono'){
+      for(const t of getCaptionCaretBlinkBoundaries(cue.start,cue.end,getCaptionCharacterCompletionTime(words)))boundaries.add(t);
+    }
+    if(style.exitFadeMs){
+      const duration=Math.min(style.exitFadeMs/1000,(cue.end-cue.start)/2);
+      for(let i=0;i<=8;i++){const t=cue.end-duration+duration*i/8;if(t>cue.start&&t<cue.end)boundaries.add(t);}
+    }
+    const times = [...new Set([...boundaries].map(t => Number(t.toFixed(2))))].sort((a, b) => a - b);
+    return times.slice(0, -1).flatMap((start, index) => {
+      const end = times[index + 1];
+      if (end <= start) return [];
+      let text = posTag;
+      words.forEach((w, i) => {
+        if (i) text += i - 1 === breakIdx ? '\\N' : ' ';
+        const state = getWordRevealState(w, start + 0.000001, style.reveal);
+        const chars = splitCaptionGraphemes(w.text);
+        const shown = state.visibleCharacters ?? chars.length;
+        const opacity = state.opacity * getCaptionExitOpacity(cue, start, style);
+        const alphaFor = (amount: number) => Math.round((1 - amount) * 255).toString(16).padStart(2, '0').toUpperCase();
+        // A global ASS alpha overrides BackColour/OutlineColour alpha too. Keep
+        // reveal opacity multiplied by each channel's own opacity, as in CSS.
+        const alpha = alphaFor(opacity);
+        const outlineAlpha = alphaFor(opacity * (style.box?.opacity ?? 1));
+        const shadowAlpha = alphaFor(opacity * style.shadowOpacity);
+        const color = hexToAssColor(w.customStyle?.color || style.textColor);
+        const mult = Math.max(0.25, Math.min(3, w.customStyle?.fontSizeMultiplier ?? 1));
+        text += `{\\c${color}\\fscx${Math.round(mult * 100)}\\fscy${Math.round(mult * 100)}\\1a&H${alpha}&\\2a&H${alpha}&\\3a&H${outlineAlpha}&\\4a&H${shadowAlpha}&}${escapeAssText(chars.slice(0, shown).join(''))}`;
+        text += `{\\alpha&HFF&}${escapeAssText(chars.slice(shown).join(''))}{\\alpha&H00&}`;
+      });
+      const caret = getCaptionCaret(cue, start + 0.000001, style);
+      if (!caret) return [dialogue(start, end, text)];
+      const x=Number(caret.x.toFixed(2)), y=Number(caret.y.toFixed(2));
+      const w=Number(caret.width.toFixed(2)), h=Number(caret.height.toFixed(2));
+      const drawing = `{\\an7\\pos(${x},${y})\\bord0\\shad0\\alpha&H00&\\c${hexToAssColor(caret.color)}\\p1}m 0 0 l ${w} 0 l ${w} ${h} l 0 ${h}{\\p0}`;
+      return [dialogue(start, end, text), dialogue(start, end, drawing).replace('Dialogue: 0,','Dialogue: 1,')];
+    });
+  }
+
+  if (canUseWordLift(validWords,style)) {
+    const words=getValidCueWords(cue),breakIdx=getCueLineBreakIndex(cue,words.length);
+    const slices=getPresetCueSlices(cue,words,style);
+    const defaultX=[1,4,7].includes(style.alignment)?style.marginL:[3,6,9].includes(style.alignment)?style.playResX-style.marginR:(style.marginL+style.playResX-style.marginR)/2;
+    const defaultY=style.alignment>=7?style.marginV:style.alignment>=4?style.playResY/2:style.playResY-style.marginV;
+    const basePos=posTag || String.raw`{\pos(${defaultX},${defaultY})}`;
+    return slices.flatMap(slice=>words.map((word,visibleIndex)=>{
+      const offset=getCaptionWordOffsetY(word,slice.start,style);
+      const position=basePos.replace(/\\pos\(([-\d.]+),([-\d.]+)\)/g,(_m,x,y)=>String.raw`\pos(${x},${Number(y)+offset})`);
+      let text=position;
+      words.forEach((w,i)=>{
+        if(i)text+=i-1===breakIdx?String.raw`\N`:' ';
+        const color=w.customStyle?.color || (slice.activeIdx===i?style.activeColor:style.textColor);
+        const multiplier=Math.max(.25,Math.min(3,w.customStyle?.fontSizeMultiplier??1));
+        const wordText=w.customStyle?.uppercase?w.text.toUpperCase():w.text;
+        text+=String.raw`{\alpha&H${i===visibleIndex?'00':'FF'}&\c${hexToAssColor(color)}\fscx${Math.round(multiplier*100)}\fscy${Math.round(multiplier*100)}}${escapeAssText(wordText)}`;
+      });
+      return dialogue(slice.start,slice.end,text);
+    }));
+  }
+
+  const slices = getPresetCueSlices(cue, validWords, style);
   const breakIdx = getCueLineBreakIndex(cue, validWords.length);
+  // In BorderStyle 3 the outline channel is the line background, not glyph stroke.
+  // Inline word effects must restore that box, including after the active word.
+  const resetOutlineColour = hexToAssColor(style.box?.color ?? style.outlineColor);
   const events: string[] = [];
 
   slices.forEach((slice, sIdx) => {
@@ -1751,8 +2658,8 @@ export function buildPresetCueEvents(cue: PresetTimedCue, baseStyle: ResolvedCap
           tags.push(`\\fscx${Math.round(100 * fontMult)}\\fscy${Math.round(100 * fontMult)}`);
         }
         const reset = style.activeWordBox
-          ? `{\\c${tokenTextColour}\\3c${hexToAssColor(style.outlineColor)}\\bord${style.outlineWidth}\\fscx100\\fscy100\\blur0}`
-          : `{\\c${tokenTextColour}\\3c${hexToAssColor(style.outlineColor)}\\bord${style.outlineWidth}\\fscx100\\fscy100\\blur0}`;
+          ? `{\\c${tokenTextColour}\\3c${resetOutlineColour}\\bord${style.outlineWidth}\\fscx100\\fscy100\\blur0}`
+          : `{\\c${tokenTextColour}\\3c${resetOutlineColour}\\bord${style.outlineWidth}\\fscx100\\fscy100\\blur0}`;
         piece = `{${tags.join('')}}${wordText}${reset}`;
       } else if (keywordHit) {
         // Static keyword highlight keeps its colour until the word becomes active.
@@ -1774,7 +2681,7 @@ export function buildPresetCueEvents(cue: PresetTimedCue, baseStyle: ResolvedCap
           if (fontMult !== 1) preTags.push(`\\fscx${Math.round(100 * fontMult)}\\fscy${Math.round(100 * fontMult)}`);
           if (cs?.effect === 'pill') preTags.push(`\\3c${hexToAssColor(cs.pillColor || '#ED3A7C')}\\bord8`);
           if (cs?.effect === 'glow') preTags.push(`\\blur6\\3c${tokenTextColour}`);
-          piece = `{${preTags.join('')}}${wordText}{\\c${textColour}\\3c${hexToAssColor(style.outlineColor)}\\bord${style.outlineWidth}\\fscx100\\fscy100\\blur0}`;
+          piece = `{${preTags.join('')}}${wordText}{\\c${textColour}\\3c${resetOutlineColour}\\bord${style.outlineWidth}\\fscx100\\fscy100\\blur0}`;
         }
       }
       if (i > 0) out += i - 1 === breakIdx ? '\\N' : ' ';
@@ -1807,8 +2714,11 @@ export function auditCaptionReadability(cues: PresetTimedCue[], style: ResolvedC
   let maxCps = 0;
   for (const cue of cues) {
     const duration = cue.end - cue.start;
-    if (duration <= 0.05) continue;
-    const cps = cue.text.replace(/\s+/g, ' ').trim().length / duration;
+    if (!Number.isFinite(duration) || duration <= 0) {
+      warnings.push(`cue@${cue.start.toFixed(1)}s has an invalid display duration`);
+      continue;
+    }
+    const cps = cue.text.replace(/\\N/g, ' ').replace(/\s+/g, ' ').trim().length / duration;
     maxCps = Math.max(maxCps, cps);
     if (cps > CAPTION_READABILITY.maxCharsPerSecond) {
       warnings.push(

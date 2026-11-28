@@ -1,4 +1,10 @@
-import React, { useState, useEffect } from 'react';
+import {initialPublishAccount} from '../shared/publishAccountChoice';
+import {PublishRenderedReview} from './PublishRenderedReview';
+import type {PublishMediaReview} from '../services/publishingService';
+import {tikTokCommercialErrors} from '../../server/src/shared/tiktokCommercialDisclosure';
+import {TikTokComposerConstraints,emptyTikTokSelection} from './TikTokComposerConstraints';
+import type {TikTokComposerOptions} from '../services/publishingService';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Send,
   Calendar,
@@ -29,6 +35,7 @@ export interface PublishModalProps {
   initialCaption?: string;
   initialTags?: string[];
   initialPlatform?: SocialPlatform;
+  autopilotRunId?: string;
 }
 
 export const PublishModal: React.FC<PublishModalProps> = ({
@@ -41,7 +48,10 @@ export const PublishModal: React.FC<PublishModalProps> = ({
   initialCaption = '',
   initialTags = [],
   initialPlatform,
+  autopilotRunId,
 }) => {
+  const accountsLoadingRef=useRef(false);
+  const accountsGeneration=useRef(0);
   const [accounts, setAccounts] = useState<SafeSocialAccountConnection[]>([]);
   const [selectedConnectionId, setSelectedConnectionId] = useState<string>('');
   const [loadingAccounts, setLoadingAccounts] = useState(false);
@@ -51,7 +61,7 @@ export const PublishModal: React.FC<PublishModalProps> = ({
   const [title, setTitle] = useState(initialTitle);
   const [caption, setCaption] = useState(initialCaption);
   const [tags, setTags] = useState(initialTags.join(', '));
-  const [privacy, setPrivacy] = useState<'public' | 'unlisted' | 'private'>('public');
+  const [privacy, setPrivacy] = useState<'public' | 'unlisted' | 'private'>('private');
 
   // Scheduling State
   const [publishMode, setPublishMode] = useState<'now' | 'scheduled'>('now');
@@ -65,6 +75,20 @@ export const PublishModal: React.FC<PublishModalProps> = ({
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
 
+  const [renderReview,setRenderReview]=useState<PublishMediaReview|null>(null);
+  const [renderReviewLoading,setRenderReviewLoading]=useState(false);
+  const [renderReviewError,setRenderReviewError]=useState<string|null>(null);
+  const [renderReviewLoaded,setRenderReviewLoaded]=useState(false);
+  const [renderReviewed,setRenderReviewed]=useState(false);
+  const [reviewedDecisionKey,setReviewedDecisionKey]=useState<string|null>(null);
+  const [renderReviewRefresh,setRenderReviewRefresh]=useState(0);
+  const reviewGeneration=useRef(0);
+  const [tiktokOptions,setTikTokOptions]=useState<TikTokComposerOptions|null>(null);
+  const [tiktokLoading,setTikTokLoading]=useState(false);
+  const [tiktokError,setTikTokError]=useState<string|null>(null);
+  const [tiktokSelection,setTikTokSelection]=useState(emptyTikTokSelection);
+  const [tiktokRefresh,setTikTokRefresh]=useState(0);
+  const tiktokGeneration=useRef(0);
   const hasMedia = Boolean(clipId);
 
   const isAccountDisabled = (account: SafeSocialAccountConnection): boolean => {
@@ -77,24 +101,32 @@ export const PublishModal: React.FC<PublishModalProps> = ({
   };
 
   useEffect(() => {
+    const generation=++accountsGeneration.current;
+    setAccounts([]);setSelectedConnectionId('');
+    accountsLoadingRef.current=false;setLoadingAccounts(false);
     if (isOpen) {
-      loadAccounts();
+      loadAccounts(generation);
       setTitle(initialTitle);
       setCaption(initialCaption);
       setTags(initialTags.join(', '));
+      setPrivacy('private');
+      setSelectedConnectionId('');
       setFeedback(null);
       setPreview(null);
     }
-  }, [isOpen, initialTitle, initialCaption]);
+    return ()=>{++accountsGeneration.current;accountsLoadingRef.current=false;};
+  }, [isOpen, initialTitle, initialCaption, initialPlatform,projectId,clipId,autopilotRunId]);
 
-  const loadAccounts = async () => {
+  const loadAccounts = async (generation:number) => {
     try {
+      accountsLoadingRef.current=true;
       setLoadingAccounts(true);
       const [accountsRes, capsRes] = await Promise.all([
         socialService.getAccounts().catch(() => ({ accounts: [] })),
         publishingService.getCapabilities().catch(() => DEFAULT_PLATFORM_CAPABILITIES),
       ]);
 
+      if(accountsGeneration.current!==generation)return;
       const connected = accountsRes.accounts || [];
       const caps = capsRes || DEFAULT_PLATFORM_CAPABILITIES;
       setAccounts(connected);
@@ -106,36 +138,56 @@ export const PublishModal: React.FC<PublishModalProps> = ({
         return c ? !c.supportsTextOnly : (a.provider === 'youtube' || a.provider === 'instagram' || a.provider === 'tiktok');
       };
 
-      if (connected.length > 0) {
-        if (initialPlatform) {
-          const match = connected.find((a) => a.provider === initialPlatform && !checkDisabled(a));
-          if (match) {
-            setSelectedConnectionId(match.id);
-          } else {
-            const firstEnabled = connected.find((a) => !checkDisabled(a));
-            setSelectedConnectionId(firstEnabled ? firstEnabled.id : (hasMedia ? connected[0].id : ''));
-          }
-        } else {
-          const firstEnabled = connected.find((a) => !checkDisabled(a));
-          setSelectedConnectionId(firstEnabled ? firstEnabled.id : (hasMedia ? connected[0].id : ''));
-        }
-      }
+      setSelectedConnectionId(initialPublishAccount(connected,initialPlatform,checkDisabled));
     } catch (err: any) {
-      console.warn('Could not load social accounts:', err?.message);
+      if(accountsGeneration.current===generation)console.warn('Could not load social accounts:', err?.message);
     } finally {
-      setLoadingAccounts(false);
+      if(accountsGeneration.current===generation){accountsLoadingRef.current=false;setLoadingAccounts(false);}
     }
   };
 
   const selectedAccount = accounts.find((a) => a.id === selectedConnectionId);
+
+  // Exactly one creator read per open/selected-account/explicit refresh, not caption edits.
+  useEffect(()=>{
+    const generation=++tiktokGeneration.current;
+    setTikTokOptions(null);setTikTokError(null);setTikTokLoading(false);setTikTokSelection(emptyTikTokSelection());
+    if(!isOpen||loadingAccounts||accountsLoadingRef.current||selectedAccount?.provider!=='tiktok')return;
+    if(!selectedAccount.scopes?.includes('video.publish')){setTikTokError('TikTok Direct Post needs video.publish permission. This upload-only connection is not ready. No permission will be added automatically.');return;}
+    setTikTokLoading(true);
+    publishingService.getTikTokComposerOptions(selectedAccount.id).then(result=>{
+      if(tiktokGeneration.current!==generation)return;
+      if(result.connectionId!==selectedAccount.id)throw new Error('Creator options do not match the selected account.');
+      setTikTokOptions(result);
+    }).catch(error=>{if(tiktokGeneration.current===generation)setTikTokError(error?.message||'Current TikTok creator options could not be loaded.');}).finally(()=>{if(tiktokGeneration.current===generation)setTikTokLoading(false);});
+    return ()=>{++tiktokGeneration.current;};
+  },[isOpen,selectedConnectionId,tiktokRefresh,selectedAccount,loadingAccounts]);
+  useEffect(()=>{
+    const generation=++reviewGeneration.current;
+    setRenderReview(null);setRenderReviewLoading(false);setRenderReviewError(null);setRenderReviewLoaded(false);setRenderReviewed(false);
+    if(!isOpen||!clipId||selectedAccount?.provider!=='tiktok')return;
+    setRenderReviewLoading(true);
+    publishingService.getPublishReview(projectId,clipId).then(result=>{
+      if(reviewGeneration.current!==generation)return;
+      if(result.selection.clipId!==clipId||result.selection.projectId!==projectId)throw new Error('Reviewed render does not match the selected clip.');
+      setRenderReview(result);
+    }).catch(error=>{if(reviewGeneration.current===generation)setRenderReviewError(error?.message||'The selected rendered output could not be loaded.');}).finally(()=>{if(reviewGeneration.current===generation)setRenderReviewLoading(false);});
+    return ()=>{++reviewGeneration.current;};
+  },[isOpen,projectId,clipId,selectedConnectionId,selectedAccount,renderReviewRefresh]);
+  // Any changed post decision requires a fresh explicit review confirmation.
+  useEffect(()=>{setRenderReviewed(false);},[title,caption,tags,tiktokSelection,publishMode,scheduleDate,scheduleTime,timezone,selectedConnectionId,tiktokRefresh]);
+  const tiktokCurrent=selectedAccount?.provider==='tiktok'&&tiktokOptions?.connectionId===selectedConnectionId&&!tiktokLoading&&!tiktokError;
+  const reviewDecisionKey=JSON.stringify([projectId,clipId,selectedConnectionId,title,caption,tags,tiktokSelection,publishMode,scheduleDate,scheduleTime,timezone,renderReview?.selection,tiktokOptions?.checkedAt]);
+  const currentRenderReviewed=renderReviewed&&reviewedDecisionKey===reviewDecisionKey;
+  const tiktokReady=Boolean(renderReview&&renderReviewLoaded&&currentRenderReviewed&&!renderReviewError&&tiktokCurrent&&tiktokSelection.privacy&&tiktokOptions?.creator.privacyLevels.includes(tiktokSelection.privacy)&&tiktokSelection.musicConsent&&tikTokCommercialErrors(tiktokSelection,tiktokSelection.privacy).length===0&&typeof preview?.media_metadata?.duration_seconds==='number'&&preview.media_metadata.duration_seconds>0&&preview.media_metadata.duration_seconds<=tiktokOptions.creator.maxVideoSeconds);
+  const tiktokPayload=selectedAccount?.provider==='tiktok'?{privacy:undefined,platform_custom:{tiktok_privacy_level:tiktokSelection.privacy,tiktok_allow_comment:tiktokSelection.comment,tiktok_allow_duet:tiktokSelection.duet,tiktok_allow_stitch:tiktokSelection.stitch,tiktok_music_consent:tiktokSelection.musicConsent,tiktok_content_disclosure:tiktokSelection.disclose,tiktok_own_brand:tiktokSelection.ownBrand,tiktok_branded_content:tiktokSelection.brandedContent,tiktok_reviewed_media:currentRenderReviewed?renderReview?.selection:undefined}}:{};
 
   // Guard against having a disabled account selected when media is missing
   useEffect(() => {
     if (!selectedConnectionId || hasMedia) return;
     const current = accounts.find((a) => a.id === selectedConnectionId);
     if (current && isAccountDisabled(current)) {
-      const firstEnabled = accounts.find((a) => !isAccountDisabled(a));
-      setSelectedConnectionId(firstEnabled ? firstEnabled.id : '');
+      setSelectedConnectionId('');
     }
   }, [hasMedia, accounts, selectedConnectionId, capabilities]);
 
@@ -147,6 +199,8 @@ export const PublishModal: React.FC<PublishModalProps> = ({
       return;
     }
 
+    let cancelled = false;
+    setPreview(null);
     const runPreview = async () => {
       try {
         setIsValidating(true);
@@ -161,23 +215,26 @@ export const PublishModal: React.FC<PublishModalProps> = ({
           description: caption,
           tags: parsedTags,
           privacy,
+          ...tiktokPayload,
+          platform_custom:{...tiktokPayload.platform_custom,...(autopilotRunId?{autopilot_run_id:autopilotRunId}:{})},
         };
 
         const res = await publishingService.preview(selectedConnectionId, clipId, payload);
-        setPreview(res);
+        if (!cancelled) setPreview(res);
       } catch (err: any) {
-        setPreview(null);
+        if (!cancelled) setPreview(null);
       } finally {
-        setIsValidating(false);
+        if (!cancelled) setIsValidating(false);
       }
     };
 
     const timer = setTimeout(runPreview, 400);
-    return () => clearTimeout(timer);
-  }, [selectedConnectionId, clipId, title, caption, tags, privacy, selectedAccount, capabilities]);
+    return () => { cancelled = true; clearTimeout(timer); };
+  }, [selectedConnectionId, clipId, title, caption, tags, privacy, selectedAccount, capabilities, tiktokSelection,renderReviewed,renderReview,autopilotRunId]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if(selectedAccount?.provider==='tiktok'&&!tiktokReady){setFeedback({type:'error',message:'Load current TikTok options, choose audience/disclosure, confirm music use and review the exact rendered clip before submitting.'});return;}
     if (!selectedConnectionId) {
       setFeedback({ type: 'error', message: 'Please select a connected social account.' });
       return;
@@ -206,6 +263,8 @@ export const PublishModal: React.FC<PublishModalProps> = ({
         description: caption,
         tags: parsedTags,
         privacy,
+        ...tiktokPayload,
+        platform_custom:{...tiktokPayload.platform_custom,...(autopilotRunId?{autopilot_run_id:autopilotRunId}:{})},
       };
 
       if (publishMode === 'now') {
@@ -218,7 +277,7 @@ export const PublishModal: React.FC<PublishModalProps> = ({
         });
         setFeedback({
           type: 'success',
-          message: 'Publishing job queued successfully! Post is publishing in the background.',
+          message: 'Publishing queued. Publication is not yet confirmed. Check Publishing & Scheduling for the saved result.',
         });
       } else {
         if (!scheduleDate || !scheduleTime) {
@@ -339,6 +398,7 @@ export const PublishModal: React.FC<PublishModalProps> = ({
                       aria-disabled={disabled}
                       onClick={() => {
                         if (!disabled) {
+                          if (selectedConnectionId !== acc.id) setPrivacy('private');
                           setSelectedConnectionId(acc.id);
                         }
                       }}
@@ -468,7 +528,7 @@ export const PublishModal: React.FC<PublishModalProps> = ({
               onChange={(e) => setTags(e.target.value)}
             />
 
-            {selectedAccount?.provider === 'youtube' && (
+            {selectedAccount && ['youtube', 'instagram'].includes(selectedAccount.provider) && (
               <div>
                 <label className="text-xs font-semibold text-foreground block mb-1">Privacy</label>
                 <select
@@ -476,13 +536,22 @@ export const PublishModal: React.FC<PublishModalProps> = ({
                   onChange={(e) => setPrivacy(e.target.value as any)}
                   className="w-full text-xs bg-card border border-border rounded-2xl px-3 py-2 text-foreground"
                 >
-                  <option value="public">Public</option>
-                  <option value="unlisted">Unlisted</option>
-                  <option value="private">Private</option>
+                  <option value="private" disabled={selectedAccount.provider === 'instagram'}>Private{selectedAccount.provider === 'instagram' ? ' (not supported for Instagram)' : ''}</option>
+                  <option value="public">Public / account audience</option>
+                  {selectedAccount.provider === 'youtube' && <option value="unlisted">Unlisted</option>}
                 </select>
+                <p className="mt-1.5 text-[11px] leading-relaxed text-muted-foreground">
+                  {selectedAccount.provider === 'instagram'
+                    ? 'Instagram Reels uses your account audience. Choose Public explicitly to continue; private or unlisted posting is not supported.'
+                    : 'Private by default. Review this account and visibility before submitting.'}
+                </p>
               </div>
             )}
           </div>
+
+          {!selectedConnectionId&&initialPlatform&&accounts.length>0&&<p role="status" className="text-xs text-amber-300">No eligible {initialPlatform} account is selected. Connect that account or explicitly choose a different destination above.</p>}
+
+          {selectedAccount?.provider==='tiktok'&&<TikTokComposerConstraints mediaDurationSeconds={preview?.media_metadata?.duration_seconds} creator={tiktokCurrent?tiktokOptions!.creator:null} loading={tiktokLoading} error={tiktokError} selection={tiktokSelection} onChange={setTikTokSelection} onRefresh={()=>setTikTokRefresh(v=>v+1)}/>}
 
           {/* Validation Warnings */}
           {preview && preview.warnings.length > 0 && (
@@ -499,6 +568,8 @@ export const PublishModal: React.FC<PublishModalProps> = ({
             </div>
           )}
 
+          {selectedAccount?.provider==='tiktok'&&<PublishRenderedReview url={renderReview?.url||null} loading={renderReviewLoading} error={renderReviewError} mediaLoaded={renderReviewLoaded} reviewed={currentRenderReviewed} renderVersion={renderReview?.selection.renderVersion??null} onLoaded={()=>setRenderReviewLoaded(true)} onError={()=>{setRenderReviewLoaded(false);setRenderReviewed(false);setRenderReviewError('The selected video could not be played. Reload it before review.');}} onReviewed={value=>{setRenderReviewed(value);setReviewedDecisionKey(value?reviewDecisionKey:null);}} onRefresh={()=>setRenderReviewRefresh(value=>value+1)}/>}
+
           {/* Footer Submit */}
           <div className="pt-2">
             <ShinyButton
@@ -507,8 +578,10 @@ export const PublishModal: React.FC<PublishModalProps> = ({
               className="w-full h-11 text-sm font-semibold"
               disabled={
                 isSubmitting ||
+                (selectedAccount?.provider==='tiktok'&&!tiktokReady) ||
                 accounts.length === 0 ||
                 !selectedConnectionId ||
+                Boolean(preview && !preview.valid) ||
                 Boolean(selectedAccount && isAccountDisabled(selectedAccount))
               }
               leftIcon={

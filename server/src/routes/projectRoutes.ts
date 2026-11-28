@@ -26,6 +26,7 @@ import {
   getProjectClipCandidates,
   updateProjectClipCandidate,
   createProjectClip,
+  recoverProjectClipCreation,
   getProjectClips,
   getClip,
   renderClip,
@@ -43,6 +44,7 @@ import {
   getClipCaptions,
   analyzeClipReframe,
   getClipReframe,
+  trackClipSubject,
   generateClipProducerPlan,
   getClipProducerPlans,
   getClipProducerPlan,
@@ -72,9 +74,11 @@ import {
 } from '../controllers/proEditorController.js';
 import {
   getMediaCapabilities,
+  syncProjectMediaLibrary,
   searchMedia,
   listMediaAssets,
   getMediaAsset,
+  getSelectedMediaVideoPreview,
   getSimilarMediaAssets,
   importRemoteMedia,
   detectClipBrollOpportunities,
@@ -116,6 +120,9 @@ router.get('/projects/:id/multimodal-job', requireAuth, asyncHandler(getMultimod
 
 // Phase 11: Clip Rendering Engine Routes
 router.post('/projects/:id/clips', requireAuth, expensiveLimiter, asyncHandler(createProjectClip));
+// Read-only recovery does not consume the AI processing bucket. General API
+// limiting and authentication still apply; this handler forces lookup-only.
+router.post('/projects/:id/clips/recover', requireAuth, asyncHandler(recoverProjectClipCreation));
 router.get('/projects/:id/clips', requireAuth, asyncHandler(getProjectClips));
 router.get('/clips/:clipId', requireAuth, resolvePublicId('clipId', 'clips'), asyncHandler(getClip));
 router.post('/clips/:clipId/render', requireAuth, resolvePublicId('clipId', 'clips'), expensiveLimiter, asyncHandler(renderClip));
@@ -137,6 +144,7 @@ router.get('/audio-assets/:assetId/waveform', requireAuth, asyncHandler(getAsset
 // Phase 13: Smart Auto-Reframe Routes
 router.post('/clips/:clipId/reframe/analyze', requireAuth, expensiveLimiter, asyncHandler(analyzeClipReframe));
 router.get('/clips/:clipId/reframe', requireAuth, asyncHandler(getClipReframe));
+router.post('/clips/:clipId/track-subject', requireAuth, expensiveLimiter, asyncHandler(trackClipSubject));
 
 // Phase 17: Vireo Producer (AI Editing Agent) Routes
 router.post('/clips/:clipId/producer/plan', requireAuth, expensiveLimiter, asyncHandler(generateClipProducerPlan));
@@ -165,9 +173,11 @@ router.post('/editor-projects/:id/render', requireAuth, asyncHandler(renderEdito
 
 // Phase 19: Vireo AI B-Roll & Media Intelligence Routes
 router.get('/media/capabilities', requireAuth, asyncHandler(getMediaCapabilities));
+router.post('/projects/:id/media-library/sync', requireAuth, asyncHandler(syncProjectMediaLibrary));
 router.post('/media/search', requireAuth, asyncHandler(searchMedia));
 router.get('/media/assets', requireAuth, asyncHandler(listMediaAssets));
 router.get('/media/assets/:id', requireAuth, asyncHandler(getMediaAsset));
+router.post('/media/assets/:id/selected-video-preview', requireAuth, asyncHandler(getSelectedMediaVideoPreview));
 router.get('/media/assets/:id/similar', requireAuth, asyncHandler(getSimilarMediaAssets));
 router.post('/media/import', requireAuth, expensiveLimiter, asyncHandler(importRemoteMedia));
 

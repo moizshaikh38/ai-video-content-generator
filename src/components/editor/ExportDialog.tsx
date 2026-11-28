@@ -1,4 +1,6 @@
-import React, { useState, useEffect } from 'react';
+import {initialExportResolution} from '../../../server/src/shared/initialExportResolution';
+import { unassignedPanelViews } from '../../../server/src/shared/panelLayouts';
+import React, { useState, useRef, useEffect } from 'react';
 import {
   X,
   Download,
@@ -10,7 +12,8 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { RenderedClip, EditorProject } from '../../types';
-import { clipRenderService } from '../../services/clipRenderService';
+import { clipRenderService, type ExportResolution } from '../../services/clipRenderService';
+import { resolveExportDownload } from '../../utils/resolveExportDownload';
 import { triggerBrowserDownload } from '../../utils/downloadUtils';
 import {
   generatePremiereXml,
@@ -19,7 +22,17 @@ import {
   getFilenameBase,
 } from '../../utils/nleExport';
 
+const RESOLUTION_OPTIONS: Array<{ value: ExportResolution; title: string; hint: string }> = [
+  { value: '2160p', title: '4K Ultra HD', hint: '2160 short side. Sharpest, largest file' },
+  { value: '1440p', title: '1440p QHD', hint: 'Sharper than Full HD, moderate size' },
+  { value: '1080p', title: '1080p Full HD', hint: 'Recommended for TikTok, Shorts & Reels' },
+  { value: '720p', title: '720p HD', hint: 'Faster export, compact size' },
+];
+
 interface ExportDialogProps {
+  resolution?:ExportResolution;
+  onResolutionChange?:(resolution:ExportResolution)=>void;
+  hookControls?: React.ReactNode;
   isOpen: boolean;
   onClose: () => void;
   clip?: RenderedClip | null;
@@ -29,8 +42,9 @@ interface ExportDialogProps {
   renderProgress: number;
   renderStage: string;
   renderError: string | null;
+  onResolveSavedRequest?: () => void;
   renderSuccessMsg: string | null;
-  onTriggerRender: () => void;
+  onTriggerRender: (resolution: ExportResolution) => void;
   downloadUrl?: string | null;
   watermarkRequired?: boolean;
   /** Current editor caption visibility - the burn-in checkbox reflects and
@@ -43,6 +57,8 @@ interface ExportDialogProps {
 }
 
 export const ExportDialog: React.FC<ExportDialogProps> = ({
+  resolution:controlledResolution,
+  onResolutionChange,
   isOpen,
   onClose,
   clip,
@@ -52,6 +68,7 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
   renderProgress,
   renderStage,
   renderError,
+  onResolveSavedRequest,
   renderSuccessMsg,
   onTriggerRender,
   downloadUrl,
@@ -59,89 +76,74 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
   captionsEnabled = true,
   onToggleCaptions,
   downloadStale = false,
+  hookControls,
 }) => {
-  const [resolution, setResolution] = useState<'1080p' | '720p'>('1080p');
+  const [localResolution, setLocalResolution] = useState<ExportResolution>(() => initialExportResolution(clip));
+  const resolution=controlledResolution??localResolution;
+  const setResolution=(value:ExportResolution)=>{setLocalResolution(value);onResolutionChange?.(value);};
+  const unassignedViews = project ? unassignedPanelViews(project) : [];
   const [isDownloading, setIsDownloading] = useState<boolean>(false);
-  const [downloadError, setDownloadError] = useState<string | null>(null);
-  const [resolvedDownloadUrl, setResolvedDownloadUrl] = useState<string | null>(null);
-  const [resolvedFilename, setResolvedFilename] = useState<string>('clip.mp4');
-
-  // A stale render must not be offered as the changed export: drop the
-  // pre-fetched signed URL while export settings differ from the last render.
+  const downloadScope = JSON.stringify([isOpen, isRendering, clip?.id, clip?.render_version, clip?.editor_version,
+    clip?.render_status, project?.version, resolution, unassignedViews.length, renderSuccessMsg, downloadStale, downloadUrl]);
+  const scopeRef = useRef(downloadScope);
+  scopeRef.current = downloadScope;
+  const requestRef = useRef<symbol | null>(null);
+  const mountedRef = useRef(false);
+  const [downloadFailure, setDownloadFailure] = useState<{scope: string; message: string; stale: boolean} | null>(null);
+  const downloadError = downloadFailure?.scope === downloadScope ? downloadFailure.message : null;
+  const signingStale = Boolean(downloadFailure?.scope === downloadScope && downloadFailure.stale);
+  const exportNeedsRender = downloadStale || signingStale;
   useEffect(() => {
-    if (downloadStale) setResolvedDownloadUrl(null);
-  }, [downloadStale]);
-
-  // Pre-fetch signed download URL as soon as clip is ready or render completes
-  useEffect(() => {
-    if (!isOpen || !clip?.id) return;
-    if (clip.render_status === 'ready' || renderSuccessMsg) {
-      clipRenderService
-        .getDownloadUrl(clip.id)
-        .then((res) => {
-          if (res.signedUrl) {
-            setResolvedDownloadUrl(res.signedUrl);
-            if (res.filename) setResolvedFilename(res.filename);
-          }
-        })
-        .catch(() => {});
-    }
-  }, [isOpen, clip?.id, clip?.render_status, renderSuccessMsg]);
-
+    mountedRef.current = true;
+    requestRef.current = null;
+    setIsDownloading(false);
+    setDownloadFailure(null);
+    return () => { mountedRef.current = false; requestRef.current = null; };
+  }, [downloadScope]);
   const handleDownloadClip = async () => {
-    if (!clip?.id && !resolvedDownloadUrl && !downloadUrl) {
-      setDownloadError('No clip ID or download URL is available.');
+    if (!isOpen || isRendering || requestRef.current || unassignedViews.length > 0 || exportNeedsRender) return;
+    if (!clip?.id && !downloadUrl) {
+      setDownloadFailure({scope: downloadScope, message: 'No clip ID or download URL is available.', stale: false});
       return;
     }
 
+    const request = Symbol('download');
+    requestRef.current = request;
+    const current = () => mountedRef.current && scopeRef.current === downloadScope && requestRef.current === request;
     setIsDownloading(true);
-    setDownloadError(null);
+    setDownloadFailure(null);
 
     try {
-      let targetUrl = resolvedDownloadUrl || downloadUrl;
-      let targetFilename = resolvedFilename || (clip?.title
-        ? `${clip.title.replace(/[^a-zA-Z0-9_-]/g, '_')}.mp4`
-        : 'vireo-clip.mp4');
+      // Revalidate at click time. An earlier signed preview/download URL must
+      // never hide a newer server rejection for a clip-backed export.
+      const { signedUrl: targetUrl, filename: targetFilename } = await resolveExportDownload({
+        clipId: clip?.id,
+        fallbackUrl: downloadUrl,
+        fallbackFilename: clip?.title ? `${clip.title.replace(/[^a-zA-Z0-9_-]/g, '_')}.mp4` : 'vireo-clip.mp4',
+        resolve: (id) => clipRenderService.getDownloadUrl(id),
+      });
 
-      if (!targetUrl && clip?.id) {
-        try {
-          const downloadData = await clipRenderService.getDownloadUrl(clip.id);
-          if (downloadData.signedUrl) {
-            targetUrl = downloadData.signedUrl;
-            if (downloadData.filename) {
-              targetFilename = downloadData.filename;
-            }
-            setResolvedDownloadUrl(targetUrl);
-            setResolvedFilename(targetFilename);
-          }
-        } catch (fetchErr: any) {
-          if (!targetUrl) {
-            throw fetchErr;
-          }
-        }
-      }
-
-      if (!targetUrl) {
-        throw new Error('Unable to resolve a valid download URL. The clip may still be processing.');
-      }
-
+      if (!current()) return;
       await triggerBrowserDownload(targetUrl, targetFilename);
     } catch (err: any) {
-      setDownloadError(err.message || 'Failed to download video. Please try again.');
+      if (current()) setDownloadFailure({scope: downloadScope,
+        message: err.message || 'Failed to download video. Please try again.',
+        stale: err.code === 'RENDER_INPUT_CHANGED' || err.code === 'RENDER_FRESHNESS_UNVERIFIED',
+      });
     } finally {
-      setIsDownloading(false);
+      if (current()) { requestRef.current = null; setIsDownloading(false); }
     }
   };
 
   const handleExportPremiereXml = () => {
-    if (!project) return;
+    if (!project || unassignedViews.length > 0) return;
     const base = getFilenameBase(project, clip);
     const xml = generatePremiereXml(project, clip);
     downloadXmlFile(`${base}-premiere.xml`, xml);
   };
 
   const handleExportFcpxml = () => {
-    if (!project) return;
+    if (!project || unassignedViews.length > 0) return;
     const base = getFilenameBase(project, clip);
     const xml = generateFcpxml(project, clip);
     downloadXmlFile(`${base}-fcp.fcpxml`, xml);
@@ -149,29 +151,33 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
 
   if (!isOpen) return null;
 
-  const estimatedSizeMb = Math.round((duration * 0.45 * (resolution === '1080p' ? 1.5 : 0.9)) * 10) / 10;
+  // Rough MB per second by tier at the render CRF (social-content footage).
+  const sizePerSec: Record<ExportResolution, number> = { '720p': 0.4, '1080p': 0.68, '1440p': 1.2, '2160p': 2.6 };
+  const estimatedSizeMb = Math.round(duration * sizePerSec[resolution] * 10) / 10;
+  const renderedMatches = Boolean(clip?.render_output_width) && clip?.render_resolution_requested === resolution;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 glass-scrim select-none">
-      <div className="relative w-full max-w-lg glass-float rounded-3xl overflow-hidden text-neutral-200">
+      <div className="relative w-full max-w-lg max-h-[calc(100dvh-2rem)] flex flex-col glass-float rounded-3xl overflow-hidden text-neutral-200">
         {/* Header */}
-        <div className="flex items-center justify-between px-6 py-4 border-b border-white/[0.08]">
+        <div className="shrink-0 flex items-center justify-between px-4 md:px-6 py-3 md:py-4 border-b border-white/[0.08]">
           <div className="flex items-center gap-2">
             <FileVideo className="w-5 h-5 text-neutral-300" />
             <h3 className="text-base font-semibold text-white">Export Video</h3>
           </div>
           <button
             onClick={onClose}
-            className="p-1 rounded-lg text-neutral-400 hover:text-white hover:bg-white/[0.06] transition"
+            aria-label="Close export dialog"
+            className="p-1 max-md:p-2.5 short:p-2.5 rounded-lg text-neutral-400 hover:text-white hover:bg-white/[0.06] transition"
           >
             <X className="w-5 h-5" />
           </button>
         </div>
 
         {/* Body */}
-        <div className="p-6 space-y-5">
+        <div className="p-4 md:p-6 space-y-5 flex-1 min-h-0 overflow-y-auto">
           {/* Export Settings Options */}
-          {!isRendering && !renderSuccessMsg && (
+          {!isRendering && (!renderSuccessMsg || signingStale) && (
             <>
               {/* Resolution selection */}
               <div>
@@ -179,31 +185,39 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
                   Resolution
                 </label>
                 <div className="grid grid-cols-2 gap-3">
-                  <button
-                    onClick={() => setResolution('1080p')}
-                    className={`p-3 rounded-xl border text-left transition ${
-                      resolution === '1080p'
-                        ? 'bg-white/[0.06] border-white/40 text-white shadow-sm ring-1 ring-white/20'
-                        : 'bg-vc-canvas border-white/[0.08] text-neutral-400 hover:border-white/20 hover:text-neutral-200'
-                    }`}
-                  >
-                    <div className="text-sm font-semibold">1080p Full HD</div>
-                    <div className="text-xs text-neutral-500 mt-0.5">Recommended for TikTok, Shorts & Reels</div>
-                  </button>
-
-                  <button
-                    onClick={() => setResolution('720p')}
-                    className={`p-3 rounded-xl border text-left transition ${
-                      resolution === '720p'
-                        ? 'bg-white/[0.06] border-white/40 text-white shadow-sm ring-1 ring-white/20'
-                        : 'bg-vc-canvas border-white/[0.08] text-neutral-400 hover:border-white/20 hover:text-neutral-200'
-                    }`}
-                  >
-                    <div className="text-sm font-semibold">720p HD</div>
-                    <div className="text-xs text-neutral-500 mt-0.5">Faster export, compact size</div>
-                  </button>
+                  {RESOLUTION_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.value}
+                      onClick={() => setResolution(opt.value)}
+                      className={`p-3 rounded-xl border text-left transition ${
+                        resolution === opt.value
+                          ? 'bg-white/[0.06] border-white/40 text-white shadow-sm ring-1 ring-white/20'
+                          : 'bg-vc-canvas border-white/[0.08] text-neutral-400 hover:border-white/20 hover:text-neutral-200'
+                      }`}
+                    >
+                      <div className="text-sm font-semibold">{opt.title}</div>
+                      <div className="text-xs text-neutral-500 mt-0.5">{opt.hint}</div>
+                    </button>
+                  ))}
                 </div>
+                {(resolution === '1440p' || resolution === '2160p') && (
+                  <p className="text-[11px] text-neutral-400 mt-2 leading-snug">
+                    Always renders at the size you pick. If your source video has fewer pixels than that, the file is
+                    enlarged (bigger, not sharper); the result below shows the exact enlargement factor. Larger files take longer.
+                  </p>
+                )}
+                {renderedMatches && clip?.render_resolution_note && (
+                  <p className="text-[11px] text-amber-200/90 mt-1 leading-snug">{clip.render_resolution_note}</p>
+                )}
+                {renderedMatches && clip?.render_output_width && clip?.render_output_height && (
+                  <p className="text-[11px] text-neutral-300 mt-2 font-mono">
+                    Last render: {clip.render_output_width}x{clip.render_output_height}
+                    {clip.render_upscale_factor ? ` (${clip.render_upscale_factor.toFixed(2)}x from source crop)` : ''}
+                  </p>
+                )}
               </div>
+
+              {hookControls}
 
               {/* Subtitle burn-in toggle */}
               <div className="flex items-center justify-between p-3.5 rounded-xl bg-vc-canvas ">
@@ -216,7 +230,7 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
                   checked={captionsEnabled}
                   onChange={(e) => onToggleCaptions?.(e.target.checked)}
                   disabled={!onToggleCaptions}
-                  className="w-4 h-4 rounded accent-white cursor-pointer disabled:opacity-50"
+                  className="w-5 h-5 shrink-0 rounded accent-white cursor-pointer disabled:opacity-50"
                 />
               </div>
 
@@ -247,6 +261,7 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
                   <div className="flex items-center gap-2 pt-1">
                     <button
                       type="button"
+                      disabled={unassignedViews.length > 0}
                       onClick={handleExportPremiereXml}
                       className="flex-1 py-1.5 px-2.5 rounded-lg bg-vc-surface1 border border-white/[0.08] hover:border-white/20 hover:text-white text-neutral-300 text-xs font-medium transition flex items-center justify-center gap-1.5 shadow-sm active:scale-95"
                     >
@@ -255,6 +270,7 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
                     </button>
                     <button
                       type="button"
+                      disabled={unassignedViews.length > 0}
                       onClick={handleExportFcpxml}
                       className="flex-1 py-1.5 px-2.5 rounded-lg bg-vc-surface1 border border-white/[0.08] hover:border-white/20 hover:text-white text-neutral-300 text-xs font-medium transition flex items-center justify-center gap-1.5 shadow-sm active:scale-95"
                     >
@@ -265,14 +281,28 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
                 </div>
               )}
 
-              {downloadStale && (
+              {exportNeedsRender && (
                 <div className="p-3 rounded-xl bg-amber-950/30 border border-amber-800/40 text-[11px] text-amber-200/90 leading-snug">
-                  Export settings changed since the last render. Start Render again to download an updated video.
+                  This export is not verified for the current edits. Review the settings, then choose Start Render to create an updated video. No render has been started.
+                </div>
+              )}
+
+              {clip?.render_status === 'ready' && !exportNeedsRender && clip.encoded_audio_review?.status !== 'muted' && (
+                <div role="status" data-testid="encoded-audio-review" className="p-3 rounded-xl border border-amber-800/40 bg-amber-950/20 text-[11px] text-amber-100 leading-snug space-y-1">
+                  <p className="font-semibold">{clip.encoded_audio_review?.status === 'needs_review'
+                    ? 'Audio needs review' : clip.encoded_audio_review?.status === 'measured'
+                      ? 'Encoded audio measured' : 'Audio measurements unavailable'}</p>
+                  {typeof clip.encoded_audio_review?.integrated_lufs === 'number' && Number.isFinite(clip.encoded_audio_review.integrated_lufs) &&
+                    typeof clip.encoded_audio_review.true_peak_dbtp === 'number' && Number.isFinite(clip.encoded_audio_review.true_peak_dbtp) && <p>
+                      {clip.encoded_audio_review.integrated_lufs.toFixed(1)} LUFS · {clip.encoded_audio_review.true_peak_dbtp.toFixed(1)} dBTP
+                    </p>}
+                  {clip.encoded_audio_review?.issues.includes('true_peak_above_zero') && <p>The encoded true peak reaches or exceeds 0 dBTP. Review the level before publishing.</p>}
+                  <p>Listen to speech, music balance and cuts before publishing. Measurements do not verify listening quality.</p>
                 </div>
               )}
 
               {/* Existing rendered version available */}
-              {clip?.render_status === 'ready' && !downloadStale && (
+              {clip?.render_status === 'ready' && !exportNeedsRender && unassignedViews.length === 0 && (
                 <div className="p-3.5 rounded-xl bg-emerald-950/20 flex items-center justify-between gap-3">
                   <div className="text-left">
                     <div className="text-xs font-semibold text-emerald-400 flex items-center gap-1.5">
@@ -339,7 +369,7 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
           )}
 
           {/* Success Result View */}
-          {renderSuccessMsg && !isRendering && !downloadStale && (
+          {renderSuccessMsg && !isRendering && !exportNeedsRender && unassignedViews.length === 0 && (
             <div className="py-4 space-y-4 text-center">
               <CheckCircle2 className="w-12 h-12 text-emerald-400 mx-auto" />
               <div>
@@ -362,50 +392,54 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
                   <span>{isDownloading ? 'Downloading Video...' : 'Download MP4 Video'}</span>
                 </button>
 
-                {resolvedDownloadUrl && (
-                  <p className="text-[11px] text-neutral-400 mt-1">
-                    If download doesn&apos;t start automatically,{' '}
-                    <a
-                      href={resolvedDownloadUrl}
-                      download={resolvedFilename}
-                      className="text-emerald-400 underline hover:text-emerald-300 font-medium cursor-pointer"
-                    >
-                      click here to download directly
-                    </a>.
-                  </p>
-                )}
+              </div>
+            </div>
+          )}
 
-                {downloadError && (
-                  <div className="p-2.5 text-xs text-rose-300 bg-rose-950/40 rounded-xl max-w-sm text-center">
-                    {downloadError}
+          {downloadError && !isRendering && (
+            <div role="alert" className="p-2.5 text-xs text-rose-300 bg-rose-950/40 rounded-xl text-center">
+              {downloadError}
+            </div>
+          )}
+
+          {/* Error Message */}
+          {unassignedViews.length > 0 && (
+            <div role="alert" className="mb-3 p-3 rounded-xl bg-amber-500/10 text-amber-300 text-sm">
+              Set every panel view before exporting ({unassignedViews.length} unassigned). Open each scene, use its Panel buttons to review the source crop, then Apply each view.
+            </div>
+          )}
+          {renderError && !isRendering && (
+            <div className="p-3 rounded-xl bg-rose-950/50 text-xs text-rose-300 flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+              <div className="min-w-0">
+                <p>{renderError}</p>
+                {onResolveSavedRequest && (
+                  <div className="mt-3">
+                    <button type="button" onClick={onResolveSavedRequest} className="rounded-lg border border-rose-300/30 px-3 py-2 text-xs font-medium text-rose-100 hover:bg-rose-300/10">
+                      Resolve saved request
+                    </button>
+                    <p className="mt-2 text-[11px] leading-relaxed text-rose-300/80">Recover a queued render, or close an unqueued request. This does not cancel a queued render or start a new one.</p>
                   </div>
                 )}
               </div>
             </div>
           )}
-
-          {/* Error Message */}
-          {renderError && !isRendering && (
-            <div className="p-3 rounded-xl bg-rose-950/50 text-xs text-rose-300 flex items-start gap-2">
-              <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
-              <span>{renderError}</span>
-            </div>
-          )}
         </div>
 
         {/* Footer */}
-        <div className="flex items-center justify-end gap-2 px-6 py-4 bg-vc-surface1 border-t border-white/[0.08]">
+        <div className="shrink-0 flex items-center justify-end gap-2 px-4 md:px-6 py-3 md:py-4 bg-vc-surface1 border-t border-white/[0.08]">
           <button
             onClick={onClose}
             className="px-4 py-2 rounded-full bg-white/[0.06] hover:bg-white/[0.10] text-neutral-200 hover:text-white border border-white/10 shadow-[inset_0_1px_0_rgba(255,255,255,0.06)] active:bg-white/[0.04] text-xs font-medium transition"
           >
-            {renderSuccessMsg ? 'Close' : 'Cancel'}
+            {renderSuccessMsg && !signingStale ? 'Close' : 'Cancel'}
           </button>
 
-          {!isRendering && (!renderSuccessMsg || downloadStale) && (
+          {!isRendering && (!renderSuccessMsg || exportNeedsRender) && (
             <button
-              onClick={onTriggerRender}
-              className="px-5 py-2 rounded-full bg-vc-ai-hover text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.22),0_1px_2px_rgba(0,0,0,0.4),0_6px_16px_-6px_rgba(124,58,237,0.55)] hover:bg-vc-ai active:bg-violet-700 active:translate-y-px text-xs font-semibold flex items-center gap-1.5 transition"
+              disabled={isRendering || unassignedViews.length > 0}
+              onClick={() => onTriggerRender(resolution)}
+              className="disabled:opacity-40 disabled:cursor-not-allowed px-5 py-2 rounded-full bg-vc-ai-hover text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.22),0_1px_2px_rgba(0,0,0,0.4),0_6px_16px_-6px_rgba(124,58,237,0.55)] hover:bg-vc-ai active:bg-violet-700 active:translate-y-px text-xs font-semibold flex items-center gap-1.5 transition"
             >
               <Sparkles className="w-3.5 h-3.5" />
               <span>Start Render</span>

@@ -1,3 +1,6 @@
+import {runsBackgroundWorkers} from './runtimePolicy.js';
+import {supervisedExecFile} from './queue/supervisedExecFile.js';
+import type {BorrowedSourceReaders} from './queue/borrowedSourceReaders.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -5,7 +8,7 @@ import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import ffmpegStatic from 'ffmpeg-static';
-import { dataRepository } from '../db/repositories/dataRepository.js';
+import {posterAttemptKey,posterKeyMatchesRecipe,publishPosterAttempt} from './posterPublicationService.js';
 import { logger } from '../utils/logger.js';
 import { projectObjectPrefix, signObjectGet, uploadFile } from './objectStorageService.js';
 
@@ -64,39 +67,60 @@ export class ProjectPosterService {
    * Extracts one HD frame from a local path or signed URL (trying each time in order until a
    * frame comes out) and uploads it to the clips bucket under `key`. True when uploaded.
    */
-  static async extractAndUpload(input: string, times: number[], key: string, label: string): Promise<boolean> {
+  static async executeFrameProcess(input:string,at:number,outPath:string):Promise<void>{
+    const args=this.buildArgs(input,at,outPath);
+    if(process.platform==='linux')await supervisedExecFile(ffmpegBin,args,{timeoutMs:EXTRACT_TIMEOUT_MS,maxBuffer:4*1024*1024});
+    else await execFileAsync(ffmpegBin,args,{timeout:EXTRACT_TIMEOUT_MS});
+  }
+
+  static async uploadPoster(key:string,outPath:string):Promise<void>{
+    await uploadFile('clips',key,outPath,fs.statSync(outPath).size,'image/jpeg');
+  }
+
+  static async extractAndUpload(input: string, times: number[], key: string, label: string, sourceReaders?:BorrowedSourceReaders): Promise<boolean> {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vireo-poster-'));
     const outPath = path.join(tmpDir, `${crypto.randomUUID()}.jpg`);
+    let cleanupSafe=true;
     try {
+      const read=async()=>{
       for (const at of times) {
         try {
-          await execFileAsync(ffmpegBin, this.buildArgs(input, at, outPath), { timeout: EXTRACT_TIMEOUT_MS });
+          await this.executeFrameProcess(input,at,outPath);
         } catch (err: any) {
+          if(err?.code==='PROCESS_STOP_UNVERIFIED'){cleanupSafe=false;logger.error('[Poster] Frame scratch quarantined pending child exit proof',{label,tmpDir,processGroupId:err.owned_process_group});throw err;}
           logger.warn(`[Poster] ffmpeg failed for ${label} at ${at}s: ${err?.message}`);
+          // A failed encoder can leave a nonempty partial JPEG. Its process is
+          // proved stopped above, but its bytes are not a publishable result.
+          fs.rmSync(outPath,{force:true});
+          continue;
         }
         if (fs.existsSync(outPath) && fs.statSync(outPath).size > 0) break;
       }
       if (!fs.existsSync(outPath) || fs.statSync(outPath).size === 0) return false;
-      await uploadFile('clips', key, outPath, fs.statSync(outPath).size, 'image/jpeg');
+      return true;
+      };
+      if(!await (sourceReaders?sourceReaders.read(read):read()))return false;
+      // No source reads occur beyond this point. Remote upload may finish later.
+      await this.uploadPoster(key,outPath);
       return true;
     } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      if(cleanupSafe)fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   }
 
   /** Extracts a project poster from a local path or a signed URL and uploads it. Returns the key or null. */
-  static async generate(userId: string, projectId: string, input: string, durationSeconds?: number | null): Promise<string | null> {
-    const key = this.posterKey(userId, projectId);
-    const ok = await this.extractAndUpload(input, [this.frameTime(durationSeconds), 0], key, `project ${projectId}`);
+  static async generate(userId: string, projectId: string, input: string, durationSeconds?: number | null, sourceReaders?:BorrowedSourceReaders): Promise<string | null> {
+    const canonical = this.posterKey(userId, projectId);
+    const key = posterAttemptKey(canonical);
+    const ok = await this.extractAndUpload(input, [this.frameTime(durationSeconds), 0], key, `project ${projectId}`,sourceReaders);
     if (!ok) return null;
-    await dataRepository.from('projects').update({ poster_key: key }).eq('id', projectId).eq('user_id', userId);
-    return key;
+    return publishPosterAttempt('projects',userId,projectId,key,canonical);
   }
 
-  /** Best-effort during processing, from the already-downloaded source file. Never throws. */
-  static async generateFromLocalFile(userId: string, projectId: string, videoPath: string, durationSeconds?: number | null): Promise<void> {
+  /** Best-effort during processing. Reader outcome remains recorded even when errors are swallowed. */
+  static async generateFromLocalFile(userId: string, projectId: string, videoPath: string, durationSeconds?: number | null, sourceReaders?:BorrowedSourceReaders): Promise<void> {
     try {
-      await this.generate(userId, projectId, videoPath, durationSeconds);
+      await this.generate(userId, projectId, videoPath, durationSeconds,sourceReaders);
     } catch (err: any) {
       logger.warn(`[Poster] Could not create poster for project ${projectId}: ${err?.message}`);
     }
@@ -108,7 +132,11 @@ export class ProjectPosterService {
    */
   static async getPosterUrl(project: PosterProject): Promise<string | null> {
     const expectedKey = this.posterKey(project.user_id, project.id);
-    if (project.poster_key === expectedKey) return signObjectGet('clips', expectedKey);
+    if (posterKeyMatchesRecipe(project.poster_key,expectedKey)) return signObjectGet('clips', project.poster_key!);
+
+    // Serving a durable existing poster above is metadata-only. API-only
+    // instances must not fetch source video or spawn FFmpeg for cache misses.
+    if (!runsBackgroundWorkers()) return null;
 
     if (project.source_type !== 'upload' || !project.source_url || project.video_status === 'uploading') return null;
 

@@ -1,3 +1,7 @@
+import {normalizeDurationPreference,configuredDurationTarget,type ClipDurationPreference} from '../shared/clipDurationPreferences.js';
+import {normalizeAutomaticLayoutPolicy} from '../shared/automaticLayoutPolicy.js';
+import {normalizeFramingDefaults} from '../shared/newProjectFraming.js';
+import {normalizeSourceLanguage} from './transcription/transcriptQuality.js';
 import {
   ContentGenre,
   ContentGoal,
@@ -192,7 +196,7 @@ export class GenreIntelligenceService {
       targetDuration: { min: 15, max: 45, optimal: 28 },
       recommendedLayoutMode: 'screencast',
       captionSafePlacement: 'bottom',
-      naturalLanguageKeywords: ['gaming', 'game', 'stream', 'clutch', 'fail', 'bgmi', 'minecraft', 'gta', 'valorant', 'kill', 'gameplay', 'streamer'],
+      naturalLanguageKeywords: ['gaming', 'game', 'clutch', 'fail', 'bgmi', 'minecraft', 'gta', 'valorant', 'kill', 'gameplay'],
       scoringWeights: {
         hook: 0.40,
         standalone: 0.15,
@@ -220,6 +224,30 @@ export class GenreIntelligenceService {
         'Fast-paced sequence: the stakes or challenge -> the sudden chaotic climax or clutch execution -> the unfiltered reaction and laugh.',
       editorialSafeguard:
         'Avoid selecting pure high noise without gameplay resolution or emotional payoff. Require both the action and the reaction.',
+    },
+
+    watch_party: {
+      genre: 'watch_party', displayName: 'Watch Party', description: 'Shared viewing and commentary on videos, matches, events or other recorded media.',
+      defaultGoal: 'shareable_moments', targetDuration: {min:20,max:60,optimal:40},
+      recommendedLayoutMode: 'blur', captionSafePlacement: 'bottom',
+      naturalLanguageKeywords: ['watch party', 'watchparty', 'watch along', 'watchalong', 'live reaction', 'reacting to'],
+      scoringWeights: {hook:.25,standalone:.30,insight:.10,audio:.15,visual:.20},
+      redundancyPenalty:.5,
+      reframeConfig: {maxVelocity:1,smoothingAlpha:.20,deadZone:.05,preferTwoShot:false},
+      producerDefaults: {allowInteriorPauseCuts:false,pauseThresholdSec:.75,captionStyle:'clean',punchInClimax:false,hookBannerEnabled:false},
+      selectionObjective: 'Select moments whose watched event and accompanying commentary form a complete, understandable beat.', narrativeArcPrompt: 'Keep the viewed setup or event -> commentary or response -> visible resolution together.', editorialSafeguard: 'Do not present commentary as original-event audio. Preserve the watched event, overlays and reaction context; do not assume facecam location or duplicate it.',
+    },
+
+    streaming: {
+      genre: 'streaming', displayName: 'Streaming', description: 'Live-stream highlights across chat, IRL, gaming, creative work and events.',
+      defaultGoal: 'shareable_moments', targetDuration: {min:20,max:60,optimal:40},
+      recommendedLayoutMode: 'blur', captionSafePlacement: 'bottom',
+      naturalLanguageKeywords: ['live stream', 'livestream', 'streaming', 'live chat', 'just chatting', 'irl stream'],
+      scoringWeights: {hook:.25,standalone:.30,insight:.10,audio:.15,visual:.20},
+      redundancyPenalty:.5,
+      reframeConfig: {maxVelocity:1,smoothingAlpha:.20,deadZone:.05,preferTwoShot:false},
+      producerDefaults: {allowInteriorPauseCuts:false,pauseThresholdSec:.75,captionStyle:'clean',punchInClimax:false,hookBannerEnabled:false},
+      selectionObjective: 'Select complete live moments with clear setup, interaction and payoff, not loudness alone.', narrativeArcPrompt: 'Retain the live setup -> meaningful interaction or event -> payoff and response.', editorialSafeguard: 'Do not assume every stream is gaming. Preserve relevant chat, screen, event and camera context; avoid invented audience reactions or unsupported screen/camera boundaries.',
     },
 
     sports: {
@@ -593,6 +621,8 @@ export class GenreIntelligenceService {
       'multiplayer', 'esports', 'quest', 'level up', 'npc', 'speedrun', 'nerf', 'buff', 'co-op',
       'headshot', 'discord', 'minecraft', 'fortnite', 'roblox', 'valorant',
     ],
+    watch_party: ['watch party', 'watchparty', 'watch along', 'watchalong', 'live reaction', 'reacting to'],
+    streaming: ['live stream', 'livestream', 'streaming', 'live chat', 'just chatting', 'irl stream'],
     sports: [
       'touchdown', 'goal', 'penalty', 'championship', 'quarterback', 'referee', 'halftime', 'match',
       'tournament', 'league', 'coach', 'stadium', 'offense', 'defense', 'striker', 'slam dunk',
@@ -630,24 +660,29 @@ export class GenreIntelligenceService {
    * Deterministic local auto-genre heuristic classifier.
    * Runs in sub-millisecond local time with 0 API calls and 0 costs.
    */
-  public static classifyVideoGenreLocally(input: ClassifyGenreMetricsInput): GenreSuggestion {
-    const {
-      wpm = 135,
-      ocrDensityPerMin = 0,
-      faceCount = 1,
-      sceneCutRatePerMin = 3.5,
-      silenceRatio = 0.12,
-      transcriptText = '',
-      questionDensityPerMin = 0,
-    } = input;
+  public static applyGenreSuggestion(preferences: ClipPreferences, suggestion: GenreSuggestion): ClipPreferences {
+    if (preferences.genreSelectionMode === 'manual') return preferences;
+    const genre = preferences.genreSelectionMode === 'auto' || preferences.genre === 'general'
+      ? suggestion.genre : preferences.genre;
+    return { ...preferences, genre, suggestedGenre: suggestion.genre, genreConfidence: suggestion.confidence };
+  }
 
-    const lowerText = transcriptText.toLowerCase();
+  public static classifyVideoGenreLocally(input: ClassifyGenreMetricsInput): GenreSuggestion {
+    const finite=(value:unknown,min=0,max=Infinity):number|null=>typeof value==='number'&&Number.isFinite(value)&&value>=min&&value<=max?value:null;
+    const wpm=finite(input.wpm),ocrDensityPerMin=finite(input.ocrDensityPerMin),faceCount=Number.isInteger(input.faceCount)?finite(input.faceCount):null,sceneCutRatePerMin=finite(input.sceneCutRatePerMin),silenceRatio=finite(input.silenceRatio,0,1),questionDensityPerMin=finite(input.questionDensityPerMin);
+    const transcriptText=typeof input.transcriptText==='string'?input.transcriptText:'';
+
+    const lowerText = transcriptText.normalize('NFKC').toLocaleLowerCase('en').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+    const paddedText = ` ${lowerText} `;
+    const keywordMatches: Partial<Record<ContentGenre, string[]>> = {};
     const scores: Record<ContentGenre, number> = {
       podcast_interview: 0,
       education_tutorial: 0,
       motivation: 0,
       business_finance: 0,
       gaming: 0,
+      watch_party: 0,
+      streaming: 0,
       sports: 0,
       news_politics: 0,
       comedy_entertainment: 0,
@@ -663,6 +698,8 @@ export class GenreIntelligenceService {
       motivation: [],
       business_finance: [],
       gaming: [],
+      watch_party: [],
+      streaming: [],
       sports: [],
       news_politics: [],
       comedy_entertainment: [],
@@ -677,8 +714,10 @@ export class GenreIntelligenceService {
       if (keywords.length === 0) continue;
       let matches = 0;
       for (const kw of keywords) {
-        if (lowerText.includes(kw)) {
+        const normalizedKeyword = kw.normalize('NFKC').toLocaleLowerCase('en').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+        if (paddedText.includes(` ${normalizedKeyword} `)) {
           matches++;
+          (keywordMatches[genre] ??= []).push(kw);
         }
       }
       if (matches > 0) {
@@ -688,8 +727,17 @@ export class GenreIntelligenceService {
       }
     }
 
+    // Topic words such as guide/example/concept can occur in interviews about
+    // education. Require an actual teaching directive before topic-only text
+    // can select a tutorial. Measured screen-share evidence remains separate.
+    const teachingIntent = /(?:^| )(?:in this tutorial|step by step|step [0-9]+|today (?:we|you) (?:will|are going to) learn|let me show you|here s how to|how to (?:install|build|create|configure|use|make)|follow these steps|walkthrough|lesson|course|tutorial)(?: |$)/u.test(lowerText);
+    if (!teachingIntent && (keywordMatches.education_tutorial?.length ?? 0) > 0) {
+      scores.education_tutorial = Math.min(scores.education_tutorial, 0.15);
+      reasons.education_tutorial.push('Educational topic words alone do not establish a tutorial.');
+    }
+
     // Currency and Financial Symbols
-    const financialSymbols = (lowerText.match(/[\$€£¥₹%]/g) || []).length;
+    const financialSymbols = (transcriptText.match(/[\$€£¥₹%]/g) || []).length;
     if (financialSymbols >= 2) {
       scores.business_finance += 0.30;
       reasons.business_finance.push(`Detected ${financialSymbols} financial metric/currency symbol(s).`);
@@ -697,73 +745,73 @@ export class GenreIntelligenceService {
 
     // 2. Multimodal Signal Heuristics
     // Sports: fast scene cuts, low speech pause ratio, rapid camera action
-    if (sceneCutRatePerMin >= 10.0 && silenceRatio <= 0.16) {
+    if (sceneCutRatePerMin !== null && silenceRatio !== null && sceneCutRatePerMin >= 10.0 && silenceRatio <= 0.16) {
       scores.sports += 0.35;
       reasons.sports.push(`High visual tempo (${sceneCutRatePerMin.toFixed(1)} cuts/min) and continuous audio.`);
     }
 
     // Education / Tutorial: High OCR slide density, moderate WPM
-    if (ocrDensityPerMin >= 2.0) {
+    if (ocrDensityPerMin !== null && ocrDensityPerMin >= 2.0) {
       scores.education_tutorial += 0.35;
       reasons.education_tutorial.push(`High on-screen slide/text density (${ocrDensityPerMin.toFixed(1)} OCR detections/min).`);
     }
 
     // Podcast / Interview: Multiple faces detected, elevated question mark density
-    if (faceCount >= 2) {
+    if (faceCount !== null && Number.isInteger(faceCount) && faceCount >= 2) {
       scores.podcast_interview += 0.30;
       reasons.podcast_interview.push(`Multiple subjects detected in frame (${faceCount} active face tracks).`);
     }
-    if (questionDensityPerMin >= 2.5) {
+    if (questionDensityPerMin !== null && questionDensityPerMin >= 2.5) {
       scores.podcast_interview += 0.20;
       reasons.podcast_interview.push(`Elevated conversational inquiry rate (${questionDensityPerMin.toFixed(1)} questions/min).`);
     }
 
     // Gaming: Very high visual activity with gamer keywords or fast pacing
-    if (sceneCutRatePerMin >= 8.0 && scores.gaming > 0.1) {
+    if (sceneCutRatePerMin !== null && sceneCutRatePerMin >= 8.0 && scores.gaming > 0.1) {
       scores.gaming += 0.25;
       reasons.gaming.push('High visual gameplay cut frequency with active gamer terminology.');
     }
 
     // Documentary: cinematic b-roll cut rhythm with steady narrated pacing and no multi-face dialogue
-    if (sceneCutRatePerMin >= 4.0 && sceneCutRatePerMin <= 12.0 && wpm <= 160 && faceCount <= 1 && scores.documentary > 0.1) {
+    if (sceneCutRatePerMin !== null && wpm !== null && faceCount !== null && sceneCutRatePerMin >= 4.0 && sceneCutRatePerMin <= 12.0 && wpm <= 160 && faceCount <= 1 && scores.documentary > 0.1) {
       scores.documentary += 0.20;
       reasons.documentary.push('Cinematic b-roll cut rhythm with steady narrated pacing.');
     }
 
     // Comedy: Setup and timing pause silence ratio > 0.18 with laughter or comedic markers
-    if (silenceRatio >= 0.18 && scores.comedy_entertainment > 0.15) {
+    if (silenceRatio !== null && silenceRatio >= 0.18 && scores.comedy_entertainment > 0.15) {
       scores.comedy_entertainment += 0.25;
       reasons.comedy_entertainment.push('Measured pauses characteristic of comedic timing setups.');
     }
 
     // Storytelling: High WPM flow, low scene cuts (monologue focus)
-    if (wpm >= 140 && sceneCutRatePerMin <= 4.0 && scores.storytelling > 0.15) {
+    if (wpm !== null && sceneCutRatePerMin !== null && wpm >= 140 && sceneCutRatePerMin <= 4.0 && scores.storytelling > 0.15) {
       scores.storytelling += 0.20;
-      reasons.storytelling.push('Continuous narrative speech cadence with stable single-camera framing.');
+      reasons.storytelling.push('Measured speech cadence and low scene-cut rate support a narrative heuristic.');
     }
 
     // Screen share detection: Definitive signal for Education / Coding Tutorial
-    if (input.screenShareDetected) {
+    if (input.screenShareDetected === true) {
       scores.education_tutorial += 0.55;
       reasons.education_tutorial.push('Detected on-screen desktop presentation, code editor, or application window.');
     }
 
     // Audience laughter: Definitive signal for Comedy & Entertainment
-    if (input.audienceLaughterDetected) {
+    if (input.audienceLaughterDetected === true) {
       scores.comedy_entertainment += 0.55;
       reasons.comedy_entertainment.push('Acoustic audience laughter track or chuckles detected.');
     }
 
     // Audio peak energy + visual motion: Gaming or Sports reaction
-    if (input.audioPeakEnergyDb !== undefined && input.audioPeakEnergyDb >= -18) {
-      if (sceneCutRatePerMin >= 6.0 || (input.visualMotionScore && input.visualMotionScore >= 60)) {
+    if (typeof input.audioPeakEnergyDb === 'number' && Number.isFinite(input.audioPeakEnergyDb) && input.audioPeakEnergyDb >= -18) {
+      if ((sceneCutRatePerMin !== null && sceneCutRatePerMin >= 6.0) || (finite(input.visualMotionScore,0,100) ?? -1) >= 60) {
         scores.gaming += 0.20;
         reasons.gaming.push('High-amplitude audio reaction spikes matched with rapid visual motion.');
       }
     }
 
     // High visual motion score: Sports & Action
-    if (input.visualMotionScore && input.visualMotionScore >= 70) {
+    if ((finite(input.visualMotionScore,0,100) ?? -1) >= 70) {
       scores.sports += 0.25;
       reasons.sports.push(`High dynamic camera/subject motion index (${input.visualMotionScore}/100).`);
     }
@@ -779,19 +827,30 @@ export class GenreIntelligenceService {
       }
     }
 
-    const confidence = Math.min(0.96, Math.max(0.50, Number(bestScore.toFixed(2))));
-    const winningReasons = reasons[bestGenre].length > 0 ? reasons[bestGenre] : ['Default general recommendation based on balanced signals.'];
+    // This is a heuristic score, never a measured probability of accuracy.
+    // Close votes and weak evidence must not silently steer clipping defaults.
+    const ranking = (Object.entries(scores) as [ContentGenre, number][])
+      .filter(([genre]) => genre !== 'general').sort((a, b) => b[1] - a[1]);
+    const margin = Number((ranking[0][1] - ranking[1][1]).toFixed(3));
+    const abstain = bestGenre === 'general' || bestScore < 0.30 || margin < 0.12;
+    const candidateGenre = ranking[0][1] > 0 ? ranking[0][0] : null;
+    if (abstain) bestGenre = 'general';
+    const confidence = abstain ? 0 : Math.min(0.96, Number(bestScore.toFixed(2)));
+    const winningReasons = abstain
+      ? [candidateGenre ? 'Weak or conflicting genre evidence. General defaults retained; review or choose a genre manually.' : 'No distinctive genre evidence. General defaults retained.']
+      : reasons[bestGenre];
 
     return {
       genre: bestGenre,
       confidence,
+      evidence: { version: 1, method: 'local-heuristic', status: abstain ? 'abstained' : 'suggested', confidenceIsProbability: false, candidateGenre, margin, matchedKeywords: keywordMatches },
       reasons: winningReasons,
       metrics: {
-        wpm: Math.round(wpm),
-        ocrDensity: Number(ocrDensityPerMin.toFixed(2)),
-        faceCount,
-        sceneCutRatePerMin: Number(sceneCutRatePerMin.toFixed(2)),
-        silenceRatio: Number(silenceRatio.toFixed(2)),
+        wpm: wpm === null ? null : Math.round(wpm),
+        ocrDensity: ocrDensityPerMin === null ? null : Number(ocrDensityPerMin.toFixed(2)),
+        faceCount:faceCount !== null && Number.isInteger(faceCount) ? faceCount : null,
+        sceneCutRatePerMin: sceneCutRatePerMin === null ? null : Number(sceneCutRatePerMin.toFixed(2)),
+        silenceRatio: silenceRatio === null ? null : Number(silenceRatio.toFixed(2)),
       },
     };
   }
@@ -800,11 +859,11 @@ export class GenreIntelligenceService {
    * Normalizes incoming preferences, reconciling explicit input, legacy bracketed notes, and default fallbacks.
    */
   public static normalizePreferences(
-    input?: Partial<ClipPreferences>,
+    input?: Partial<ClipPreferences> & Record<string, any>,
     legacyNotes?: string | null
   ): ClipPreferences {
     let parsedAspect: ClipAspectRatio = '9:16';
-    let parsedDuration: 'auto' | '15-30' | '30-60' | '60-90' = 'auto';
+    let parsedDuration: ClipDurationPreference = 'auto';
     let parsedGenre: ContentGenre | undefined = undefined;
     let parsedGoal: ContentGoal | undefined = undefined;
     let parsedTopics: string[] | undefined = undefined;
@@ -819,7 +878,7 @@ export class GenreIntelligenceService {
       const durMatch = legacyNotes.match(/\[Duration:\s*([^\]]+)\]/i);
       if (durMatch) {
         const cleanDur = durMatch[1].trim().replace(/s$/i, '');
-        if (['auto', '15-30', '30-60', '60-90'].includes(cleanDur)) {
+        if (['auto','0-30','15-30','30-60','60-90','60-120','120-180'].includes(cleanDur)) {
           parsedDuration = cleanDur as any;
         } else if (cleanDur.includes('15') || cleanDur.includes('30')) {
           parsedDuration = '15-30';
@@ -854,6 +913,10 @@ export class GenreIntelligenceService {
       }
     }
 
+    const requestedCount = input?.targetClipCount;
+    const targetClipCount = typeof requestedCount === 'number' && Number.isSafeInteger(requestedCount) && requestedCount >= 1 && requestedCount <= 20
+      ? requestedCount : undefined;
+
     const resolvedGenre: ContentGenre =
       input?.genre && input.genre in this.GENRE_PROFILES
         ? input.genre
@@ -875,16 +938,37 @@ export class GenreIntelligenceService {
         ? input.contentGoal
         : parsedGoal || defaultProfile.defaultGoal;
 
+    const rawSuggestedGenre = input?.suggestedGenre ?? input?.suggested_genre;
+    const suggestedGenre: ContentGenre | undefined =
+      typeof rawSuggestedGenre === 'string' && rawSuggestedGenre in this.GENRE_PROFILES
+        ? (rawSuggestedGenre as ContentGenre)
+        : undefined;
+    const rawConfidence = input?.genreConfidence ?? input?.genre_confidence;
+    const genreConfidence: number | undefined =
+      typeof rawConfidence === 'number' && Number.isFinite(rawConfidence) ? rawConfidence : undefined;
+    const rawSelectionMode = input?.genreSelectionMode ?? input?.genre_selection_mode;
+    const explicitSelectionMode: ClipPreferences['genreSelectionMode'] | undefined =
+      rawSelectionMode === 'auto' || rawSelectionMode === 'manual' || rawSelectionMode === 'suggested'
+        ? rawSelectionMode
+        : undefined;
+    const hasExplicitNonGeneralGenre = Boolean(
+      input?.genre && input.genre in this.GENRE_PROFILES && input.genre !== 'general'
+    );
+
     return {
+      layoutPolicy:normalizeAutomaticLayoutPolicy(input?.layoutPolicy),
+      framingDefaults: normalizeFramingDefaults(input?.framingDefaults),
+      sourceLanguage: normalizeSourceLanguage(input?.sourceLanguage),
       genre: resolvedGenre,
-      // Selection-mode default follows the UI: 'auto' when no genre was chosen
-      // (enables classification), 'manual' when a client set an explicit genre
-      // but omitted the mode (preserves explicit intent).
-      genreSelectionMode: input?.genreSelectionMode || (input?.genre ? 'manual' : 'auto'),
-      suggestedGenre: input?.suggestedGenre,
-      genreConfidence: input?.genreConfidence,
+      // Selection-mode default follows the UI: 'auto' when no genre or only the
+      // default 'general' baseline was passed without an explicit mode; 'manual'
+      // when a client set a specific non-general genre or explicit 'manual' mode.
+      genreSelectionMode: explicitSelectionMode || (hasExplicitNonGeneralGenre ? 'manual' : 'auto'),
+      suggestedGenre,
+      genreConfidence,
       contentGoal: resolvedGoal,
-      preferredDurations: input?.preferredDurations || parsedDuration,
+      preferredDurations: normalizeDurationPreference(input?.preferredDurations ?? parsedDuration),
+      autoHookTitle: input?.autoHookTitle === true,
       aspectRatio: input?.aspectRatio || parsedAspect,
       topicKeywords: Array.isArray(input?.topicKeywords)
         ? input.topicKeywords
@@ -895,6 +979,7 @@ export class GenreIntelligenceService {
           ? input.allowInteriorPauseCuts
           : defaultProfile.producerDefaults.allowInteriorPauseCuts,
       captionStyle: input?.captionStyle,
+      targetClipCount,
       profileVersion: input?.profileVersion || 1,
     };
   }
@@ -929,14 +1014,7 @@ export class GenreIntelligenceService {
     const genreProfile = this.getGenreProfile(normalized.genre);
 
     // 1. Target Duration resolution
-    let targetDuration = { ...genreProfile.targetDuration };
-    if (normalized.preferredDurations === '15-30') {
-      targetDuration = { min: 15, max: 30, optimal: 24 };
-    } else if (normalized.preferredDurations === '30-60') {
-      targetDuration = { min: 30, max: 60, optimal: 45 };
-    } else if (normalized.preferredDurations === '60-90') {
-      targetDuration = { min: 60, max: 90, optimal: 75 };
-    }
+    const targetDuration = configuredDurationTarget(normalized.preferredDurations,genreProfile.targetDuration);
 
     // 2. Caption Style precedence: Explicit Override > User Preference > Creator Profile > Genre Profile
     let captionStyle: CaptionStyle = genreProfile.producerDefaults.captionStyle;

@@ -1,3 +1,7 @@
+import{SparseCaptionEmojiControl}from'./SparseCaptionEmojiControl';
+import {hookMode} from '../../../server/src/shared/hookDisplayMode';
+import {applyCaptionPositionPreset} from '../../lib/captionPositionPreset';
+import { captionLegacyColorDefaults } from '../../lib/captionPresets';
 import React, { useRef, useState } from 'react';
 import { UpdateProjectOptions } from '../../hooks/useEditorProject';
 import { retimeItemSpeed } from '../../utils/timelineRipple';
@@ -58,7 +62,6 @@ import {
   CAPTION_PRESETS,
   getEditorCaptionPresetId,
   resolveEditorCaptionStyle,
-  applyPresetToEditorCaption,
 } from '../../lib/captionPresets';
 
 interface ContextualInspectorProps {
@@ -74,7 +77,8 @@ interface ContextualInspectorProps {
   onUpdateItem: (itemId: string, updates: Partial<EditorTrackItem>, options?: UpdateProjectOptions) => void;
   onAddKeyframe: (itemId: string, property: any, value: number, easing: any, time?: number) => void;
   onDeleteKeyframe: (itemId: string, keyframeId: string) => void;
-  onApplyCaptionPreset: (preset: CaptionPresetId) => void;
+  onApplyCaptionPreset: (preset: CaptionPresetId, options?: {keepColors?: boolean}) => void;
+  hookControls?: React.ReactNode;
   /** Plan-allowed caption preset ids (lowercase); undefined while entitlements load. */
   allowedCaptionPresetIds?: string[];
   /** Discoverable Captions On/Off; re-enabling restores the last chosen preset. */
@@ -117,6 +121,7 @@ export const ContextualInspector: React.FC<ContextualInspectorProps> = ({
   onAddKeyframe: _onAddKeyframe,
   onDeleteKeyframe: _onDeleteKeyframe,
   onApplyCaptionPreset,
+  hookControls,
   allowedCaptionPresetIds,
   onToggleCaptions,
   onActionNotice,
@@ -173,7 +178,7 @@ export const ContextualInspector: React.FC<ContextualInspectorProps> = ({
       const clamped = Math.min(Math.max(parsed, 0.5), project.canvas.duration);
       if (Math.abs(clamped - hookDuration) < 0.01) return;
       const end = selectedItem.timeline_start + clamped;
-      onUpdateItem(selectedItem.id, { timeline_end: end, source_end: end });
+      onUpdateItem(selectedItem.id, { timeline_end: end, source_end: end, text: { ...textConfig, hook_display_mode: undefined } });
     };
 
     const handleRegenerateHook = async () => {
@@ -259,7 +264,7 @@ export const ContextualInspector: React.FC<ContextualInspectorProps> = ({
     };
 
     return (
-      <aside className="w-[350px] shrink-0 z-20 flex flex-col gap-4 min-h-0 overflow-y-auto border-r border-vc-border bg-vc-surface1 p-4 text-xs text-vc-text-secondary select-none animate-panelSlideIn">
+      <aside className="w-[350px] max-md:absolute short:absolute max-md:left-[52px] short:left-[52px] max-md:right-0 short:right-0 max-md:bottom-0 short:bottom-0 max-md:w-auto short:w-auto max-md:h-[34%] short:h-[34%] max-md:z-30 short:z-30 max-md:border-r-0 short:border-r-0 max-md:border-t short:border-t max-md:rounded-t-2xl short:rounded-t-2xl max-md:shadow-2xl short:shadow-2xl shrink-0 z-20 flex flex-col gap-4 min-h-0 overflow-y-auto border-r border-vc-border bg-vc-surface1 p-4 text-xs text-vc-text-secondary select-none animate-panelSlideIn">
         {/* Header */}
         <div className="flex items-center justify-between pb-3 border-b border-white/[0.08]">
           <div className="flex items-center gap-2">
@@ -302,8 +307,9 @@ export const ContextualInspector: React.FC<ContextualInspectorProps> = ({
         {isAutoHook && (
           <div className="space-y-2 pb-3 border-b border-white/[0.08]">
             <label className="text-[11px] font-semibold text-vc-text-secondary uppercase tracking-wider">
-              Opening Hook
+              Hook
             </label>
+            {hookControls}
             <div className="flex items-center gap-2">
               <div className="flex items-center gap-1.5 flex-1">
                 <span className="text-vc-text-muted text-[10px]">Duration</span>
@@ -836,7 +842,7 @@ export const ContextualInspector: React.FC<ContextualInspectorProps> = ({
   // If a track item is actively selected on timeline/canvas, show item property inspector
   if (selectedItem) {
     return (
-      <aside className="w-[350px] shrink-0 z-20 flex flex-col gap-4 min-h-0 overflow-y-auto border-r border-vc-border bg-vc-surface1 p-4 text-xs text-vc-text-secondary select-none">
+      <aside className="w-[350px] max-md:absolute short:absolute max-md:left-[52px] short:left-[52px] max-md:right-0 short:right-0 max-md:bottom-0 short:bottom-0 max-md:w-auto short:w-auto max-md:h-[34%] short:h-[34%] max-md:z-30 short:z-30 max-md:border-r-0 short:border-r-0 max-md:border-t short:border-t max-md:rounded-t-2xl short:rounded-t-2xl max-md:shadow-2xl short:shadow-2xl shrink-0 z-20 flex flex-col gap-4 min-h-0 overflow-y-auto border-r border-vc-border bg-vc-surface1 p-4 text-xs text-vc-text-secondary select-none">
         <div className="flex items-center justify-between pb-3 border-b border-white/[0.08]">
           <div className="flex items-center gap-2">
             <Sliders className="w-4 h-4 text-vc-text-secondary" />
@@ -951,7 +957,7 @@ export const ContextualInspector: React.FC<ContextualInspectorProps> = ({
                 // track holds content past the item, which would misalign.
                 const next = retimeItemSpeed(project, selectedItem.track_id, selectedItem.id, speed);
                 if (!next) {
-                  onActionNotice?.('Speed not changed: a locked track has content past this item. Unlock it first - nothing was changed.');
+                  onActionNotice?.('Speed not changed: unlock the selected item and overlapping or later content, and use a constant-speed clip. Nothing was changed.');
                   return;
                 }
                 onActionNotice?.(null);
@@ -1151,7 +1157,7 @@ export const ContextualInspector: React.FC<ContextualInspectorProps> = ({
   // When no item is selected, display the tool panel for the active sidebar tab
   return (
     <aside
-      className="w-[350px] bg-vc-surface1/95 backdrop-blur-2xl border-r border-white/[0.08] flex flex-col text-xs text-vc-text-secondary overflow-y-auto select-none shrink-0 z-20 shadow-[12px_0_40px_rgba(0,0,0,0.65)] p-4 gap-3 animate-panelSlideIn"
+      className="w-[350px] max-md:absolute short:absolute max-md:left-[52px] short:left-[52px] max-md:right-0 short:right-0 max-md:bottom-0 short:bottom-0 max-md:w-auto short:w-auto max-md:h-[34%] short:h-[34%] max-md:z-30 short:z-30 max-md:border-r-0 short:border-r-0 max-md:border-t short:border-t max-md:rounded-t-2xl short:rounded-t-2xl max-md:shadow-2xl short:shadow-2xl bg-vc-surface1/95 backdrop-blur-2xl border-r border-white/[0.08] flex flex-col text-xs text-vc-text-secondary overflow-y-auto select-none shrink-0 z-20 shadow-[12px_0_40px_rgba(0,0,0,0.65)] p-4 gap-3 animate-panelSlideIn"
     >
       {/* 1. CAPTIONS TAB */}
       {activeSidebarTab === 'captions' && (() => {
@@ -1160,7 +1166,8 @@ export const ContextualInspector: React.FC<ContextualInspectorProps> = ({
 
         const captionsHidden = Boolean(captionTrack?.hidden);
         const galleryPresetId = getEditorCaptionPresetId(captionItem?.caption);
-        const selectedPresetId: CaptionPresetId | null = captionsHidden ? 'none' : galleryPresetId;
+        const linkedHook = hookMode(project as any);
+        const selectedPresetId: CaptionPresetId | null = captionsHidden && !linkedHook ? 'none' : galleryPresetId;
         const legacyStyleLabel =
           !captionsHidden && !galleryPresetId ? String(captionItem?.caption?.style || clip?.caption_style || 'clean') : null;
         const resolvedCaptionStyle = captionsHidden
@@ -1188,8 +1195,7 @@ export const ContextualInspector: React.FC<ContextualInspectorProps> = ({
                     cues: i.caption?.cues || [],
                     style: i.caption?.style || 'clean',
                     position: i.caption?.position || 'bottom',
-                    highlight_color: i.caption?.highlight_color || '#FFE600',
-                    primary_color: i.caption?.primary_color || '#FFFFFF',
+                    ...captionLegacyColorDefaults(i.caption, '#FFE600'),
                     ...i.caption,
                     ...updates,
                   },
@@ -1200,35 +1206,7 @@ export const ContextualInspector: React.FC<ContextualInspectorProps> = ({
         };
 
         const handleSelectCaptionPreset = (presetId: CaptionPresetId) => {
-          if (keepColors && presetId !== 'none') {
-            onUpdateProject((prev) => ({
-              ...prev,
-              tracks: prev.tracks.map((t) => {
-                if (t.type !== 'CAPTION') return t;
-                return {
-                  ...t,
-                  hidden: false,
-                  items: t.items.map((i) => {
-                    const currentPrimary = i.caption?.primary_color;
-                    const currentHighlight = i.caption?.highlight_color;
-                    const currentStroke = i.caption?.stroke_color;
-                    const applied = applyPresetToEditorCaption(i.caption, presetId);
-                    return {
-                      ...i,
-                      caption: {
-                        ...applied,
-                        ...(currentPrimary ? { primary_color: currentPrimary } : {}),
-                        ...(currentHighlight ? { highlight_color: currentHighlight } : {}),
-                        ...(currentStroke ? { stroke_color: currentStroke } : {}),
-                      },
-                    };
-                  }),
-                };
-              }),
-            }));
-          } else {
-            onApplyCaptionPreset(presetId);
-          }
+          onApplyCaptionPreset(presetId, { keepColors });
         };
 
         return (
@@ -1247,7 +1225,7 @@ export const ContextualInspector: React.FC<ContextualInspectorProps> = ({
               <div className="flex items-center gap-2">
                 {selectedPresetId && selectedPresetId !== 'none' && (
                   <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-white/[0.08] text-vc-text-primary capitalize">
-                    {selectedPresetId.replace('_', ' ')}
+                    {CAPTION_PRESETS[selectedPresetId].label}
                   </span>
                 )}
                 {onToggleCaptions && (
@@ -1267,6 +1245,8 @@ export const ContextualInspector: React.FC<ContextualInspectorProps> = ({
                 )}
               </div>
             </div>
+
+            {hookControls}
 
             {/* One tab bar. The old second level duplicated the first — "All Controls" was
                 literally Typography + Effects — so it is gone; sections collapse instead. */}
@@ -1292,8 +1272,10 @@ export const ContextualInspector: React.FC<ContextualInspectorProps> = ({
               })}
             </div>
 
+            <SparseCaptionEmojiControl project={project} onUpdateProject={onUpdateProject}/>
+
             {/* One disabled state for the whole studio — it used to be duplicated per tab. */}
-            {captionsHidden ? (
+            {captionsHidden && !linkedHook ? (
               <PanelEmpty
                 icon={Subtitles}
                 title="Captions are off for this clip"
@@ -1339,7 +1321,7 @@ export const ContextualInspector: React.FC<ContextualInspectorProps> = ({
                           type="button"
                           role="radio"
                           aria-checked={active}
-                          onClick={() => handleUpdateCaptionProperties({ position: pos })}
+                          onClick={() => onUpdateProject(prev=>({...prev,tracks:prev.tracks.map(t=>t.type!=='CAPTION'?t:{...t,items:t.items.map(i=>applyCaptionPositionPreset(i,pos))})}))}
                           className={`py-1.5 rounded-lg border text-xs capitalize transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-white/60 ${
                             active
                               ? 'bg-white/[0.12] border-white/40 text-vc-text-primary font-semibold'

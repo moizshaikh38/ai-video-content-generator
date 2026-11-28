@@ -1,0 +1,19 @@
+# Natural single-camera four-person qualification
+
+2026-11-18 18:05 IST. Private local qualification, no activation, deployment or paid calls.
+
+NASA Crew-2 discussion source page and selected media in provenance.json. Commons describes NASA-created content as public domain in US, with NASA logo/insignia restrictions retained. Source12-26s shows four naturally seated people in one camera, no synthetic montage or multi-webcam layout. The available downloaded transcode is426x240, visibly soft for portrait closeups. Higher-resolution attempted download returned429; fetching stopped with no retry monitor. Initial0-14excerpt included a studio-host/screen cut and was overwritten before it could be mistaken for a natural-four acceptance. The retained accepted excerpt is12-26s, SHA recorded.
+
+Fresh normal source download/analysis detected4faces in60/60samples. Bodies4in59samples,5inone. Actual normal controller and EditorShell controls plus directPro graph used against local auth/entitlement/storage fixtures, no transcript/selection/job/upload result claim. The direct reviewed plan then uses actual computeShotComposition/buildShotCompositionFilter, no method replacement. Four distinct face closeups visible in decoded0/3/6/9/12s board with no neighboring face fragments or duplicate camera in those samples. It remains explicit face-window/aspect-review, not ordinary automatic assignment or full-body proof.
+
+Strict-body diagnostic is more than the single5body detection: subject4 lacks a valid persistent face-body association, and subject2/3 body envelopes overlap. Do not remove the extra region or narrow their bodies to manufacture strict success. Ordinary route still abstains. The explicit face-only review route uses different semantics and is labeled as such. Three/Four actual control auto-assignment, quality on independent natural sources, full product export jobs and smooth active-speaker Fill remain open.
+
+Two earlier natural search candidates were rejected from decoded source boards: round-table multi-camera/back-facing participants, and a larger mixed audience/panel. They were not Four fixtures. No claim that natural-four acquisition was impossible.
+
+## 18:08 source-bound local review integration
+
+Removed method replacement entirely in a new harness. Fresh source analysis records aspect-face-v1 only with explicit local-review environment flag, existing adaptive/conversation flags and manually declared discussion context. shotPlanOptions carries these analysis-owned review flags through the actual controller, EditorShell preview and directPro compiler. Actual Auto control shows Layout Auto: Four; fresh decoded export matches four assigned closeups. Normal no-review run remains ordinary shared Fit. No seeded geometry, manual crop coordinates or computeShotComposition method replacement. This is a local manual-discussion-context source fixture, not Genre Auto/transcript/upload-to-end or render-job proof. Captions disabled for isolated visual test. Manual Three/Four template buttons still leave unassigned views and are not settled by Auto Four review. Persisted production settings are unchanged; review flags off by default.
+
+## 18:06 relative speaker control
+
+Same simultaneous four faces compared with identical source, muted and independent wrong-speech inputs. Three1.6s windows, whole-wave MFCC exact160-frame slices, no padding or threshold changes. Visually speaking microphone person subject4 ranks first for all modes, including wrong speech and mute. Wrong-source top margins2.03/2.64/3.84 versus genuine1.98/2.76/3.78; mute margins2.59/4.07/4.77. Thus competitive ranking does not solve voice-person binding and cannot enable Fill. The apparent correct source ranking is insufficient. Numerical conversion parity from separate verified work is not reopened. No paid calls/new weights/model installs.

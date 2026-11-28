@@ -25,7 +25,7 @@ export const CAPTION_PRESET_GROUPS: CaptionPresetGroup[] = [
     id: 'clean',
     label: 'Clean & Readable',
     hint: 'Understated styles that stay out of the way.',
-    presetIds: ['simple', 'vireo_clean', 'think_media', 'soft_backdrop', 'editorial', 'vireo_editorial'],
+    presetIds: ['simple', 'vireo_clean', 'vireo_echo_slide', 'think_media', 'soft_backdrop', 'editorial', 'vireo_editorial'],
   },
   {
     id: 'high_energy',
@@ -37,19 +37,19 @@ export const CAPTION_PRESET_GROUPS: CaptionPresetGroup[] = [
     id: 'word_by_word',
     label: 'Word-by-Word',
     hint: 'Each word lands on beat with the audio.',
-    presetIds: ['karaoke', 'vireo_oneword', 'vireo_sweep', 'vireo_spring', 'compact_creator'],
+    presetIds: ['word_cut', 'soft_build', 'typewriter', 'soft_cut', 'retro_3d', 'crossline', 'karaoke', 'vireo_oneword', 'vireo_sweep', 'vireo_spring', 'compact_creator'],
   },
   {
     id: 'badge_pill',
     label: 'Badge & Pill',
     hint: 'Captions sit inside a rounded plate or chip.',
-    presetIds: ['deep_diver', 'vireo_pill', 'vireo_capsule', 'two_color_highlight'],
+    presetIds: ['chip_background', 'glide', 'with_backdrop', 'deep_diver', 'vireo_pill', 'vireo_capsule', 'two_color_highlight'],
   },
   {
     id: 'neon',
     label: 'Neon & Color Pop',
     hint: 'Saturated accents for a louder look.',
-    presetIds: ['vireo_neon', 'vireo_lime'],
+    presetIds: ['vireo_comic_default', 'vireo_comic_red_green', 'vireo_comic_violet_white', 'vireo_neon', 'vireo_lime', 'vireo_comic_punch', 'vireo_prism_stamp'],
   },
 ];
 

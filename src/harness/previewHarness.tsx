@@ -45,7 +45,13 @@ const baseItem: EditorTrackItem = {
 const params = new URLSearchParams(window.location.search);
 const AR = (params.get('ar') || '9:16') as '9:16' | '1:1' | '16:9';
 const vp = params.get('video');
-const VIDEO_URL = vp === 'portrait' ? '/harness/clip-portrait.mp4' : vp === 'twoshot' ? '/harness/clip-twoshot.mp4' : '/harness/clip.mp4';
+const HARNESS_VIDEOS: Record<string, string> = {
+  portrait: '/harness/clip-portrait.mp4',
+  twoshot: '/harness/clip-twoshot.mp4',
+  lab: '/harness/clip-lab.mp4',
+  voa: '/harness/clip-voa.mp4',
+};
+const VIDEO_URL = HARNESS_VIDEOS[vp || ''] || '/harness/clip.mp4';
 // TEST-ONLY: ?framing=split exercises the split-layout preview (top/bottom speaker stack).
 if (params.get('framing') === 'split') {
   (baseItem as any).layout_mode = 'split';
@@ -108,7 +114,9 @@ const makeProject = (item: EditorTrackItem): EditorProject =>
         locked: false,
         muted: true,
         hidden: false,
-        items: [item],
+        items: params.get('scenes') === '2'
+          ? [{ ...item, timeline_end: 2, source_end: 2 } as any, { ...baseItem, id: 'item-2', timeline_start: 2, timeline_end: 4, source_start: 2, source_end: 4, crop: { mode: 'blur', band: '4:3', focusX: 0.5, focusY: 0.5, scale: 1 } } as any]
+          : [item],
       },
       ...(SPLIT_CAPTIONS
         ? [
@@ -202,7 +210,9 @@ function ShellTemplateApp() {
             timeline_start: 0, timeline_end: 9, source_start: 0, source_end: 9,
             source_path: 'vireo-mark.png',
             transform: { position_x: 60, position_y: -200, scale: 0.5, rotation: 0, opacity: 1, position_space: 'design_center' },
-            keyframes: [], effects: [], hidden: false, locked: false, muted: false, z_index: 25,
+            // ?noovl=1 hides this overlay-parity fixture logo for clean
+            // preview/export framing comparisons.
+            keyframes: [], effects: [], hidden: params.get('noovl') === '1', locked: false, muted: false, z_index: 25,
           },
         ],
       },
@@ -246,10 +256,10 @@ function ShellTemplateApp() {
         tracks: project.tracks,
         playhead: project.playhead,
         settings: project.settings,
-        version: (project as any).version,
+        version: editorProject.version,
       } as any);
       const clipRow = await clipRenderService.getClip(SHELL_CLIP_ID);
-      const payload = buildClipEditorUpdatePayload(project as any, clipRow);
+      const payload = {...buildClipEditorUpdatePayload(project as any, clipRow),editorProjectRevision:{id:savedProject.id,version:savedProject.version}};
       await clipRenderService.updateClipEditor(SHELL_CLIP_ID, payload);
       const afterClip: any = await clipRenderService.getClip(SHELL_CLIP_ID);
       const afterProject: any = await proEditorService.getEditorProject(editorProject.id);
@@ -288,9 +298,12 @@ function ShellTemplateApp() {
             crop_config: { mode: 'smart' }, start_seconds: 0,
           },
           project,
-          cleanSourceUrl: '/harness/clip-twoshot.mp4',
+          // Source binding follows ?video= so per-clip reframe data is shown
+          // on that clip's actual media (default stays the twoshot fixture).
+          cleanSourceUrl: HARNESS_VIDEOS[vp || ''] || '/harness/clip-twoshot.mp4',
           renderedPreviewUrl: null,
-          watermarkRequired: false,
+          // ?wm=1 exercises the free-plan watermark badge overlay in preview.
+          watermarkRequired: params.get('wm') === '1',
           // EditorShell forwards this prop to PreviewCanvas verbatim (the real
           // ClipEditorPage supplies transcript cues); mirror the caption track.
           cues: [
@@ -325,10 +338,12 @@ function ShellTemplateApp() {
 }
 
 function HarnessApp() {
-  const [item, setItem] = useState<EditorTrackItem>(baseItem);
+  const [item, setItem] = useState<EditorTrackItem>(params.get('panels') ? ({ ...baseItem, panels: { layout: params.get('panels') as any, slots: [] } } as any) : baseItem);
   const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
-  const project = makeProject(item);
+  const [canvasPatch, setCanvasPatch] = useState<any>({});
+  const baseProject = makeProject(item);
+  const project = { ...baseProject, canvas: { ...baseProject.canvas, ...canvasPatch } } as any;
 
   const handleApplyOutputTemplate = (templateId: OutputTemplateId) => {
     const tpl = getOutputTemplate(templateId);
@@ -387,6 +402,10 @@ function HarnessApp() {
         onSelectItem: (id: string | null) => setSelectedItemId(id),
         onDeleteItem: () => {},
         onUpdateItemTransform: () => {},
+        onUpdateItemPanels: (itemId: string, panels: any) => {
+          (window as any).__panelCalls = [...((window as any).__panelCalls || []), { itemId, panels }];
+          setItem((prev) => ({ ...prev, panels } as any));
+        },
         onUpdateItemCrop: (itemId: string, crop: { mode: 'fit' | 'fill' | 'custom'; focusX: number; focusY: number; scale?: number }) => {
           window.__cropCalls.push({ itemId, crop });
           setItem((prev) => ({ ...prev, crop: { ...crop } }));
@@ -397,7 +416,10 @@ function HarnessApp() {
         showSafeGuides: false,
         onToggleSafeGuides: () => {},
         onChangeAspectRatio: () => {},
-        onUpdateCropMode: () => {},
+        onUpdateCropMode: (mode: string) => setItem((prev) => ({ ...prev, crop: { mode: (mode === 'center' || mode === 'smart' ? 'fill' : mode) as any, focusX: 0.5, focusY: 0.5, scale: 1 } })),
+        onUpdateCanvas: (patch: any) => setCanvasPatch((p: any) => ({ ...p, ...patch })),
+        clipId: 'harness-clip',
+        onSetTracker: () => {},
         videoRef,
         cues: HARNESS_CUES,
         speakerSplit: HARNESS_SPEAKER_SPLIT,

@@ -1,3 +1,13 @@
+import {getMongoClient,getMongoDb} from '../../db/mongoClient.js';
+import {multimodalLeaseFilter,multimodalLeaseLost} from './multimodalJobLease.js';
+import type {VideoAnalysisJobRecord} from '../../types/index.js';
+import type {OcrExecution} from './ocrFeatureService.js';
+import {multimodalTranscriptSourceCurrent} from '../../shared/multimodalTranscriptSource.js';
+import {multimodalSourceKey} from '../../shared/multimodalSourceKey.js';
+import {transcriptSnapshotIdentity} from '../../shared/transcriptSnapshotIdentity.js';
+import {sourceObjectReceiptMatches,type SourceObjectReceipt} from '../../shared/sourceObjectReceipt.js';
+import {headObject} from '../objectStorageService.js';
+import {unverifiedMultimodalSignals,type MultimodalSignalEvidence} from '../../shared/multimodalSignalEvidence.js';
 import crypto from 'node:crypto';
 import { dataRepository, ownerContext } from '../../db/repositories/dataRepository.js';
 import { logger } from '../../utils/logger.js';
@@ -15,6 +25,7 @@ import { VideoSceneService } from './videoSceneService.js';
 import { FaceFeatureService } from './faceFeatureService.js';
 
 export interface FuseTimelineOptions {
+  signalEvidence?:MultimodalSignalEvidence;
   projectId: string;
   durationSeconds: number;
   segments: TranscriptSegment[];
@@ -24,7 +35,8 @@ export interface FuseTimelineOptions {
   faceIntervals: FacePresenceInterval[];
   audioEnergyDb?: number;
   facePresenceRatio?: number;
-  ocrStatus?: 'detected' | 'empty' | 'NOT_CONFIGURED';
+  ocrStatus?: 'detected' | 'empty' | 'NOT_CONFIGURED' | 'unavailable';
+  ocrExecution?:OcrExecution;
 }
 
 /**
@@ -50,6 +62,9 @@ export class MultimodalTimelineService {
       ocrStatus = 'empty',
     } = options;
 
+    const signalEvidence=structuredClone(options.signalEvidence||unverifiedMultimodalSignals());
+    // A successful receipt cannot promote the fuser's compatibility fallback.
+    if(signalEvidence.audioVolume.status==='completed'&&!Number.isFinite(options.audioEnergyDb))signalEvidence.audioVolume={status:'unavailable',method:'missing-volume-measurement',scope:'whole-source'};
     const timelineSegments: MultimodalTimelineSegment[] = [];
 
     let totalVisualActivity = 0;
@@ -114,6 +129,7 @@ export class MultimodalTimelineService {
       segments.length > 0 ? Math.round(totalVisualActivity / segments.length) : 50;
 
     return {
+      signal_evidence:signalEvidence,
       project_id: projectId,
       duration_seconds: durationSeconds,
       scene_cuts: sceneCuts,
@@ -122,6 +138,7 @@ export class MultimodalTimelineService {
       segments: timelineSegments,
       keyframes,
       summary_metadata: {
+        ocr_execution:options.ocrExecution,
         total_scene_cuts: sceneCuts.length,
         average_visual_activity: avgVisualActivity,
         silence_ratio: Math.min(1.0, silenceRatio),
@@ -138,6 +155,7 @@ export class MultimodalTimelineService {
     projectId: string;
     userId: string;
     timeline: MultimodalTimeline;
+    sourceReceipt?:SourceObjectReceipt;transcriptSnapshot?:string;lease:VideoAnalysisJobRecord;
   }): Promise<VideoAnalysisRecord> {
     const { projectId, userId, timeline } = params;
 
@@ -148,6 +166,8 @@ export class MultimodalTimelineService {
         status: 'completed',
         timeline,
         metadata: {
+          source_receipt:params.sourceReceipt,
+          transcript_snapshot_sha256:params.transcriptSnapshot,
           analyzed_at: new Date().toISOString(),
           duration_seconds: timeline.duration_seconds,
           segment_count: timeline.segments.length,
@@ -155,43 +175,42 @@ export class MultimodalTimelineService {
         updated_at: new Date().toISOString(),
       };
 
-      const { data: existing } = await dataRepository
-        .from('video_analyses')
-        .select('id')
-        .eq('project_id', projectId)
-        .maybeSingle();
-
-      if (existing) {
-        const { data: updated, error: updateErr } = await dataRepository
-          .from('video_analyses')
-          .update(payload)
-          .eq('id', existing.id)
-          .select()
-          .single();
-
-        if (updateErr) {
-          throw new Error(`Failed to update video analysis: ${updateErr.message}`);
-        }
-        return updated as VideoAnalysisRecord;
-      } else {
-        const newId = crypto.randomUUID();
-        const insertPayload = {
-          id: newId,
-          ...payload,
-          created_at: new Date().toISOString(),
-        };
-
-        const { data: inserted, error: insertErr } = await dataRepository
-          .from('video_analyses')
-          .insert(insertPayload)
-          .select()
-          .single();
-
-        if (insertErr) {
-          throw new Error(`Failed to insert video analysis: ${insertErr.message}`);
-        }
-        return inserted as VideoAnalysisRecord;
+      if(params.lease){
+        const lease=params.lease;
+        if(lease.project_id!==projectId||lease.user_id!==userId)throw multimodalLeaseLost();
+        const db=await getMongoDb(),client=await getMongoClient(),session=client.startSession();
+        try{return await session.withTransaction(async()=>{
+          const now=new Date();
+          const owned=await db.collection('video_analysis_jobs').updateOne(multimodalLeaseFilter(lease,now),{$set:{status:'completed',stage:'completed',progress:100,updated_at:now,locked_at:null,error_message:null,next_retry_at:null}},{session});
+          if(owned.matchedCount!==1)throw multimodalLeaseLost();
+          const col=db.collection('video_analyses');
+          const existing=await col.findOne({project_id:projectId,user_id:userId},{session});
+          const record={...payload,id:existing?.id||crypto.randomUUID(),created_at:existing?.created_at||now.toISOString()} as VideoAnalysisRecord;
+          if(existing)await col.updateOne({_id:existing._id},{$set:record},{session});
+          else await col.insertOne(record,{session});
+          return record;
+        },{readPreference:'primary',readConcern:{level:'snapshot'},writeConcern:{w:'majority'},maxCommitTimeMS:10_000,timeoutMS:15_000});}
+        finally{await session.endSession();}
       }
+
+      throw multimodalLeaseLost();
+    });
+  }
+
+  /** Normal consumers must use this freshness boundary, not the raw record
+   * getter. No migration: legacy/local-only records cannot certify current data.
+   * HEAD receipt validation proves object validator continuity at this read,
+   * not transcript accuracy or browser-media-byte parity. */
+  public static async getFreshAnalysis(projectId:string,userId:string):Promise<VideoAnalysisRecord|null>{
+    return ownerContext.run(userId,async()=>{
+      const record=await this.getAnalysis(projectId,userId);if(!record||record.status!=='completed')return null;
+      const {data:project}=await dataRepository.from('projects').select('id,source_url,storage_path').eq('id',projectId).eq('user_id',userId).maybeSingle();
+      const {data:transcript}=await dataRepository.from('transcripts').select('*').eq('project_id',projectId).eq('user_id',userId).maybeSingle();
+      const sourceKey=multimodalSourceKey(project);
+      if(!sourceKey||!transcript||transcript.quality_assessment?.status==='needs_review'||record.metadata?.transcript_snapshot_sha256!==transcriptSnapshotIdentity(transcript))return null;
+      if(!multimodalTranscriptSourceCurrent(transcript,record.metadata?.source_receipt))return null;
+      try{const head=await headObject('source',sourceKey);if(!sourceObjectReceiptMatches(record.metadata?.source_receipt,sourceKey,head))return null;}catch{return null;}
+      return record;
     });
   }
 

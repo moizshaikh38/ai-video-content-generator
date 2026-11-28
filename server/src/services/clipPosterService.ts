@@ -1,4 +1,5 @@
-import { dataRepository } from '../db/repositories/dataRepository.js';
+import {runsBackgroundWorkers} from './runtimePolicy.js';
+import {posterAttemptKey,posterKeyMatchesRecipe,publishPosterAttempt} from './posterPublicationService.js';
 import { logger } from '../utils/logger.js';
 import { clipObjectPrefix, signObjectGet } from './objectStorageService.js';
 import { ProjectPosterService } from './projectPosterService.js';
@@ -45,25 +46,26 @@ export class ClipPosterService {
   }
 
   private static async store(clip: PosterClip, input: string, rendered: boolean): Promise<string | null> {
-    const key = this.posterKey(clip, rendered);
+    const canonical = this.posterKey(clip, rendered);
+    const key = posterAttemptKey(canonical);
     const ok = await ProjectPosterService.extractAndUpload(input, this.frameTimes(clip, rendered), key, `clip ${clip.id}`);
     if (!ok) return null;
-    await dataRepository.from('clips').update({ poster_key: key }).eq('id', clip.id).eq('user_id', clip.user_id);
-    return key;
+    return publishPosterAttempt('clips',clip.user_id,clip.id,key,canonical,rendered?{$expr:{$eq:[{$ifNull:['$render_version',1]},Number(clip.render_version||1)]},output_storage_path:clip.output_storage_path}:{});
   }
 
-  /** Best-effort right after a render, from the local output file. Never throws. */
+  /** Best-effort after render. Unknown child exit must retain the borrowed output. */
   static async generateFromRenderedFile(clip: PosterClip, outputPath: string): Promise<void> {
     try {
       await this.store({ ...clip, render_status: 'ready', output_storage_path: clip.output_storage_path || 'local' }, outputPath, true);
     } catch (err: any) {
+      if(err?.code==='PROCESS_STOP_UNVERIFIED')throw err;
       logger.warn(`[Poster] Could not create poster for clip ${clip.id}: ${err?.message}`);
     }
   }
 
   /** Signed URL of an up-to-date poster, or null if none exists yet (no generation). */
   static async signedUrlIfReady(clip: PosterClip): Promise<string | null> {
-    if (!clip.poster_key || clip.poster_key !== this.expectedKey(clip)) return null;
+    if (!clip.poster_key || !posterKeyMatchesRecipe(clip.poster_key,this.expectedKey(clip))) return null;
     try {
       return await signObjectGet('clips', clip.poster_key);
     } catch {
@@ -75,6 +77,10 @@ export class ClipPosterService {
   static async getPosterUrl(clip: PosterClip): Promise<string | null> {
     const ready = await this.signedUrlIfReady(clip);
     if (ready) return ready;
+
+    // Durable poster reuse is safe on the API. Cache misses belong to a
+    // processing worker, never an implicit source fetch/FFmpeg job here.
+    if (!runsBackgroundWorkers()) return null;
 
     const rendered = isRendered(clip);
     const sourceKey = rendered ? clip.output_storage_path : clip.source_storage_path;

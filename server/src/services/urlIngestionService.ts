@@ -1,11 +1,26 @@
+import {recordUrlImportAttempt,finishUrlImportAttempt} from './urlImportCleanupService.js';
+import {runsBackgroundWorkers} from './runtimePolicy.js';
+import {KickImportService} from './kickImportService.js';
+import {downloadCloudVideo,probeCloudVideo} from './cloudVideoImportService.js';
+import {subtitleProjectDefaults} from '../shared/subtitleProjectDefaults.js';
+import {youtubeAcquisitionCache,type YouTubeAcquisitionKey} from './youtubeAcquisitionCache.js';
+import {TwitchImportService} from './twitchImportService.js';
+import {pinnedPublicMediaFetch} from '../utils/pinnedHttpsAssetFetch.js';
+import {supportedYouTubeJsArgs} from '../shared/youtubeRuntime.js';
+import {runYouTubeStrategyAttempts} from '../utils/youtubeAttemptPolicy.js';
+import {resolveYouTubeOutputArtifact} from '../utils/youtubeOutputArtifact.js';
+import {YOUTUBE_SOURCE_FORMAT,YOUTUBE_SOURCE_FORMAT_SORT} from '../utils/youtubeFormatPolicy.js';
+import {withNewProjectFraming} from '../shared/newProjectFraming.js';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import { pipeline } from 'node:stream/promises';
 import { Readable } from 'node:stream';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import {performance} from 'node:perf_hooks';
 import ffmpegStatic from 'ffmpeg-static';
 import { config } from '../config/index.js';
 import { logger } from '../utils/logger.js';
@@ -15,16 +30,25 @@ import {
   classifyYouTubeFailure,
   mostInformativeFailure,
   toAppError,
-  type YouTubeFailure,
 } from '../utils/youtubeErrorClassifier.js';
 import { uploadFile, sourceObjectKey } from './objectStorageService.js';
 import { dataRepository } from '../db/repositories/dataRepository.js';
 import { GenreIntelligenceService } from './genreIntelligenceService.js';
+import {insertProjectWithinQuota, projectQuotaPolicy, type ProjectQuotaPolicy} from '../db/repositories/projectQuotaRepository.js';
+import {EntitlementService} from './entitlementService.js';
+import { createProjectRetention } from '../shared/projectRetention.js';
 
 const execFileAsync = promisify(execFile);
 
 export interface IngestUrlOptions {
   userId: string;
+  /** Server-resolved entitlement only. Missing callers remain legacy-safe. */
+  creationPlanId?: string;
+  /** Server-resolved policy; never a client-provided allowance. */
+  projectQuota?: ProjectQuotaPolicy;
+  /** Internal server-resolved subtitle creation, never raw request fields. */
+  subtitleProject?: {hormoziAllowed:boolean};
+  maxBytes?: number;
   projectId?: string;
   url: string;
   title?: string;
@@ -70,7 +94,7 @@ export interface YouTubeMetadataResult {
 }
 
 export interface UrlProbeMetadataResult {
-  provider: 'youtube' | 'direct';
+  provider: 'youtube' | 'direct' | 'twitch' | 'kick' | 'google_drive' | 'dropbox';
   normalizedUrl: string;
   title?: string;
   duration?: number;
@@ -179,7 +203,9 @@ export class UrlIngestionService {
   public static async downloadToTempFile(
     initialUrl: string,
     maxBytes: number = config.maxVideoBytes,
-    timeoutMs: number = 60000
+    timeoutMs: number = 60000,
+    byteRange?: {start:number;length:number},
+    httpsOnly = false
   ): Promise<{ tempFilePath: string; totalBytes: number; contentType: string }> {
     const tempDir = os.tmpdir();
     const tempFileName = `vireo-ingest-${Date.now()}-${crypto.randomUUID()}.tmp`;
@@ -203,6 +229,7 @@ export class UrlIngestionService {
 
     resetStreamTimer();
 
+    try {
     // Follow redirects manually to validate SSRF on every hop
     while (redirectCount <= maxRedirects) {
       if (streamController.signal.aborted) {
@@ -210,15 +237,7 @@ export class UrlIngestionService {
       }
 
       try {
-        response = await fetch(currentUrl, {
-          method: 'GET',
-          redirect: 'manual',
-          signal: streamController.signal,
-          headers: {
-            'User-Agent': 'VireoClip/1.0 (Media Ingestion; +https://vireoclip.ai)',
-            Accept: 'video/*,*/*;q=0.8',
-          },
-        });
+        response = await pinnedPublicMediaFetch(currentUrl, streamController.signal,{byteRange,httpsOnly});
         resetStreamTimer();
       } catch (fetchErr: any) {
         if (fetchErr.name === 'AbortError' || streamController.signal.aborted) {
@@ -234,6 +253,7 @@ export class UrlIngestionService {
           throw new AppError('Redirect response was missing Location header.', 502, 'REDIRECT_FAILED');
         }
 
+        await response.body?.cancel();
         const nextUrl = new URL(location, currentUrl).toString();
         // Re-validate target URL for SSRF before following
         await UrlValidator.validateVideoUrl(nextUrl);
@@ -252,6 +272,8 @@ export class UrlIngestionService {
       throw new AppError(`Remote server returned HTTP ${status} when fetching video.`, 502, 'REMOTE_FETCH_FAILED');
     }
 
+    if(byteRange){const cr=response.headers.get('content-range')?.match(/^bytes (\d+)-(\d+)\/(\d+)$/);if(response.status!==206||!cr||Number(cr[1])!==byteRange.start||Number(cr[2])!==byteRange.start+byteRange.length-1||Number(cr[3])<=Number(cr[2])){await response.body?.cancel();throw new AppError('Video host did not honor the requested byte range.',502,'INVALID_MEDIA_RANGE');}}
+
     // Check declared Content-Length
     const contentLengthHeader = response.headers.get('content-length');
     if (contentLengthHeader) {
@@ -267,6 +289,7 @@ export class UrlIngestionService {
       }
     }
 
+    if(byteRange&&contentLengthHeader!==null&&Number(contentLengthHeader)!==byteRange.length){await response.body?.cancel();throw new AppError('Unexpected media byte-range length.',502,'INVALID_MEDIA_RANGE');}
     const contentType = response.headers.get('content-type') || 'video/mp4';
 
     // Stream to disk and strictly track downloaded byte count
@@ -332,6 +355,7 @@ export class UrlIngestionService {
         fileStream.on('error', reject);
       });
 
+      if(byteRange&&bytesWritten!==byteRange.length)throw new AppError('Incomplete video byte range.',502,'INVALID_MEDIA_RANGE');
       return {
         tempFilePath,
         totalBytes: bytesWritten,
@@ -367,6 +391,10 @@ export class UrlIngestionService {
       }
       throw streamErr;
     }
+    } finally {
+      if (streamTimer) clearTimeout(streamTimer);
+      if (response?.body && !response.body.locked) await response.body.cancel().catch(() => {});
+    }
   }
 
   /**
@@ -376,7 +404,10 @@ export class UrlIngestionService {
     if (process.env.PYTHON_PATH && fs.existsSync(process.env.PYTHON_PATH)) {
       return process.env.PYTHON_PATH;
     }
+    const moduleDir = path.dirname(fileURLToPath(import.meta.url));
     const candidates = [
+      path.resolve(moduleDir, '../../python/.venv/bin/python'),
+      path.resolve(moduleDir, '../../python/.venv/Scripts/python.exe'),
       path.resolve(process.cwd(), 'python_embed/python.exe'),
       path.resolve(process.cwd(), 'server/python_embed/python.exe'),
       path.resolve(process.cwd(), '../server/python_embed/python.exe'),
@@ -406,7 +437,12 @@ export class UrlIngestionService {
       return { command: process.env.YT_DLP_PATH, prefixArgs: [] };
     }
 
+    const moduleDir = path.dirname(fileURLToPath(import.meta.url));
     const standaloneCandidates = [
+      path.resolve(moduleDir, '../../python/.venv/bin/yt-dlp'),
+      path.resolve(moduleDir, '../../python/.venv/Scripts/yt-dlp.exe'),
+      path.resolve(moduleDir, '../../yt-dlp'),
+      path.resolve(moduleDir, '../../yt-dlp.exe'),
       path.resolve(process.cwd(), 'yt-dlp'),
       path.resolve(process.cwd(), 'server/yt-dlp'),
       path.resolve(process.cwd(), '../server/yt-dlp'),
@@ -417,6 +453,9 @@ export class UrlIngestionService {
       path.resolve(process.cwd(), '../server/python/.venv/bin/yt-dlp'),
       path.resolve(process.cwd(), 'python/.venv/Scripts/yt-dlp.exe'),
       path.resolve(process.cwd(), 'server/python/.venv/Scripts/yt-dlp.exe'),
+      '/usr/local/bin/yt-dlp',
+      '/opt/homebrew/bin/yt-dlp',
+      '/usr/bin/yt-dlp',
     ];
 
     for (const bin of standaloneCandidates) {
@@ -486,9 +525,9 @@ export class UrlIngestionService {
    *
    * The first profile passes no `player_client` at all, which lets yt-dlp use the client set it
    * ships with — the only set that currently returns YouTube's full adaptive format ladder.
-   * Pinning a client here is what previously capped every import at 360p and broke extraction
+   * Pinning a client here previously capped imports at 360p and broke extraction
    * outright whenever YouTube retired that client's formats, so the pinned profiles exist only
-   * as fallbacks for when the default set is blocked for our IP.
+   * as fallbacks for recoverable extractor/format failures. Challenges and throttling stop the pass.
    *
    * `YOUTUBE_PLAYER_CLIENT` remains an operator escape hatch: when set it is tried first.
    */
@@ -520,8 +559,10 @@ export class UrlIngestionService {
       '--no-warnings',
       '--no-playlist',
       '--socket-timeout', '30',
-      '--retries', '3',
-      '--extractor-retries', '3',
+      '--retries', '0',
+      '--extractor-retries', '0',
+      '--fragment-retries', '0',
+      ...supportedYouTubeJsArgs(process.versions.node, process.execPath),
     ];
 
     if (extractorArgs) {
@@ -555,6 +596,7 @@ export class UrlIngestionService {
       return {};
     }
 
+    if(info.is_live===true||info.is_upcoming===true||['is_live','is_upcoming','post_live'].includes(info.live_status))throw new AppError('Live streams and upcoming videos are not supported. Use a completed video or upload your file.',400,'LIVE_SOURCE_NOT_SUPPORTED');
     try {
       const title = typeof info.title === 'string' ? info.title.trim() : undefined;
       const duration = typeof info.duration === 'number' ? info.duration : undefined;
@@ -647,52 +689,22 @@ export class UrlIngestionService {
    * Runs `yt-dlp --dump-json` across the extraction strategies until one succeeds.
    *
    * Throws an AppError for failures that describe the video itself (private, removed,
-   * members-only, ...) since no other player client can fix those. Returns null when every
+   * members-only, ...) or a challenge/throttle. Returns null when every
    * strategy failed for a reason that the download step may still get past.
    */
   private static async dumpYouTubeJson(url: string, timeoutMs: number): Promise<any | null> {
     const { command: dlCommand, prefixArgs } = this.resolveYtDlpCommand();
     const strategies = this.getYtDlpStrategies();
-    const failures: YouTubeFailure[] = [];
-
-    for (const strategy of strategies) {
-      const args = [
-        ...prefixArgs,
-        ...this.getCommonYtDlpArgs(strategy.extractorArgs),
-        '--dump-json',
-        '--skip-download',
-        url,
-      ];
-
-      try {
-        const { stdout } = await execFileAsync(dlCommand, args, {
-          timeout: timeoutMs,
-          maxBuffer: 10 * 1024 * 1024,
-        });
+    const result=await runYouTubeStrategyAttempts({strategies,timeoutMs,
+      run:async(strategy,remainingMs)=>{
+        const args=[...prefixArgs,...this.getCommonYtDlpArgs(strategy.extractorArgs),'--dump-json','--skip-download',url];
+        const {stdout}=await execFileAsync(dlCommand,args,{timeout:remainingMs,maxBuffer:10*1024*1024});
         return JSON.parse(stdout);
-      } catch (err: any) {
-        const failure = classifyYouTubeFailure({
-          stderr: err?.stderr,
-          stdout: err?.stdout,
-          message: err?.message,
-          killed: err?.killed,
-          errCode: err?.code,
-          signal: err?.signal,
-        });
-
-        logger.warn('yt-dlp metadata probe failed', {
-          strategy: strategy.label,
-          kind: failure.kind,
-          reason: failure.reason,
-        });
-
-        if (failure.terminal) {
-          throw toAppError(failure);
-        }
-        failures.push(failure);
-      }
-    }
-
+      },
+      onFailure:(strategy,failure)=>logger.warn('yt-dlp metadata probe failed',{strategy:strategy.label,kind:failure.kind,reason:failure.reason}),
+    });
+    if(result.ok)return result.value;
+    const failures=result.failures;
     const worst = mostInformativeFailure(failures);
     logger.warn('All yt-dlp metadata strategies failed', { kind: worst?.kind, reason: worst?.reason });
     return null;
@@ -711,22 +723,14 @@ export class UrlIngestionService {
     const tempDir = os.tmpdir();
     const uniqueId = `yt-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
     const outTemplate = path.join(tempDir, `${uniqueId}.%(ext)s`);
-    const expectedMp4 = path.join(tempDir, `${uniqueId}.mp4`);
 
     const { command: dlCommand, prefixArgs } = this.resolveYtDlpCommand();
     const ffmpegPath = (ffmpegStatic as unknown as string) || 'ffmpeg';
     const ffmpegDir = path.dirname(ffmpegPath);
 
-    // Prefer H.264 + AAC so the rest of the pipeline never has to transcode, then fall back
-    // through any adaptive pair, then any muxed progressive format. The final `/best` keeps a
-    // 360p-only video ingesting rather than failing outright.
-    const formatSpec = [
-      'bestvideo[vcodec^=avc1][height<=1080]+bestaudio[acodec^=mp4a]',
-      'bestvideo[height<=1080]+bestaudio',
-      'best[height<=1080]',
-      'bestvideo+bestaudio',
-      'best',
-    ].join('/');
+    // Resolution first, then frame rate and codec convenience at equal detail.
+    // Every alternative respects the source acquisition ceiling.
+    const formatSpec=YOUTUBE_SOURCE_FORMAT;
 
     const rangeArgs: string[] = [];
     if (range && (range.startSec !== undefined || range.endSec !== undefined)) {
@@ -743,12 +747,11 @@ export class UrlIngestionService {
 
     const maxFilesizeMb = Math.max(1, Math.round(maxBytes / (1024 * 1024)));
     const strategies = this.getYtDlpStrategies();
-    const failures: YouTubeFailure[] = [];
 
-    const purgePartials = () => {
+    const purgePartials = (preservePath?:string) => {
       try {
-        for (const f of fs.readdirSync(tempDir).filter((f) => f.startsWith(uniqueId))) {
-          fs.unlinkSync(path.join(tempDir, f));
+        for (const f of fs.readdirSync(tempDir).filter((f) => f.startsWith(uniqueId+'.'))) {
+          const ownedPath=path.join(tempDir,f);if(ownedPath!==preservePath)fs.unlinkSync(ownedPath);
         }
       } catch {}
     };
@@ -757,83 +760,31 @@ export class UrlIngestionService {
       `Starting YouTube download via yt-dlp: ${url} (maxBytes: ${maxBytes}, range: ${JSON.stringify(range || 'full')})`
     );
 
-    let downloaded = false;
-    for (const strategy of strategies) {
-      const args = [
-        ...prefixArgs,
-        ...this.getCommonYtDlpArgs(strategy.extractorArgs),
-        '--concurrent-fragments', '4',
-        '--ffmpeg-location', ffmpegDir,
-        '-f', formatSpec,
-        '--merge-output-format', 'mp4',
-        '--max-filesize', `${maxFilesizeMb}M`,
-        ...rangeArgs,
-        '-o', outTemplate,
-        url,
-      ];
-
-      try {
-        await execFileAsync(dlCommand, args, {
-          timeout: timeoutMs,
-          maxBuffer: 10 * 1024 * 1024,
-        });
+    const result=await runYouTubeStrategyAttempts({strategies,timeoutMs,maxBytes,
+      run:async(strategy,remainingMs)=>{
+        const args=[...prefixArgs,...this.getCommonYtDlpArgs(strategy.extractorArgs),
+          '--match-filters','!is_live & !is_upcoming & live_status !=? post_live',
+          '--concurrent-fragments','4','--ffmpeg-location',ffmpegDir,'-f',formatSpec,'--format-sort',YOUTUBE_SOURCE_FORMAT_SORT,
+          '--merge-output-format','mp4','--max-filesize',`${maxFilesizeMb}M`,...rangeArgs,'-o',outTemplate,url];
+        await execFileAsync(dlCommand,args,{timeout:remainingMs,maxBuffer:10*1024*1024});
         logger.info(`yt-dlp download succeeded using strategy ${strategy.label}`);
-        downloaded = true;
-        break;
-      } catch (dlErr: any) {
+        return true;
+      },
+      onFailure:(strategy,failure,dlErr)=>{
         purgePartials();
-
-        const failure = classifyYouTubeFailure(
-          {
-            stderr: dlErr?.stderr,
-            stdout: dlErr?.stdout,
-            message: dlErr?.message,
-            killed: dlErr?.killed,
-            errCode: dlErr?.code,
-            signal: dlErr?.signal,
-          },
-          { maxBytes }
-        );
-
-        logger.error('yt-dlp download failed', {
-          strategy: strategy.label,
-          kind: failure.kind,
-          reason: failure.reason,
-          stderr: String(dlErr?.stderr || '').slice(0, 4000),
-        });
-
-        if (failure.terminal) {
-          throw toAppError(failure);
-        }
-        failures.push(failure);
-      }
+        logger.error('yt-dlp download failed',{strategy:strategy.label,kind:failure.kind,reason:failure.reason,
+          stderr:String((dlErr as any)?.stderr||'').slice(0,4000)});
+      },
+    });
+    if(!result.ok){
+      const worst=mostInformativeFailure(result.failures);
+      throw toAppError(worst??{kind:'unknown',message:'The YouTube download failed for an unrecognised reason. The server logs hold the downloader output.',statusCode:502,code:'YOUTUBE_DOWNLOAD_FAILED',terminal:false});
     }
 
-    if (!downloaded) {
-      const worst = mostInformativeFailure(failures);
-      throw toAppError(
-        worst ?? {
-          kind: 'unknown',
-          message: 'The YouTube download failed for an unrecognised reason. The server logs hold the downloader output.',
-          statusCode: 502,
-          code: 'YOUTUBE_DOWNLOAD_FAILED',
-          terminal: false,
-        }
-      );
-    }
-
-    // Identify final merged output file
-    let finalPath = expectedMp4;
-    if (!fs.existsSync(finalPath)) {
-      // Check if yt-dlp left .mkv or other extension
-      const matches = fs.readdirSync(tempDir).filter((f) => f.startsWith(uniqueId));
-      if (matches.length > 0) {
-        finalPath = path.join(tempDir, matches[0]);
-      } else {
-        throw new AppError('Downloaded YouTube video file was not generated.', 500, 'YOUTUBE_DOWNLOAD_FAILED');
-      }
-    }
-
+    // Accept only a completed merge target, never a sidecar or individual stream.
+    let artifact:ReturnType<typeof resolveYouTubeOutputArtifact>;
+    try{artifact=resolveYouTubeOutputArtifact(tempDir,uniqueId);}catch(error){purgePartials();throw error;}
+    const finalPath=artifact.tempFilePath;
     const stats = fs.statSync(finalPath);
     if (stats.size === 0) {
       try { fs.unlinkSync(finalPath); } catch {}
@@ -845,10 +796,11 @@ export class UrlIngestionService {
       throw new AppError(`Downloaded YouTube video exceeds maximum allowed size of ${Math.round(maxBytes / (1024 * 1024))} MB.`, 400, 'YOUTUBE_FILE_TOO_LARGE');
     }
 
+    purgePartials(finalPath);
     return {
       tempFilePath: finalPath,
       totalBytes: stats.size,
-      contentType: 'video/mp4',
+      contentType: artifact.contentType,
     };
   }
 
@@ -856,8 +808,17 @@ export class UrlIngestionService {
    * Lightweight pre-ingest URL probe returning video metadata and auto-suggested genre in ~1s
    * without downloading the media payload.
    */
-  public static async probeUrlMetadata(url: string, timeoutMs = 15000): Promise<UrlProbeMetadataResult> {
+  public static async probeUrlMetadata(url: string, timeoutMs = 15000, userId?: string): Promise<UrlProbeMetadataResult> {
     const validated = await UrlValidator.validateVideoUrl(url);
+    if(validated.cloudSource)return probeCloudVideo(validated.cloudSource);
+    if(validated.streamSource){
+      const source=validated.streamSource;
+      if(source.provider==='kick'){const media=await KickImportService.resolve(source);return{provider:'kick',normalizedUrl:source.normalizedUrl,title:media.title,duration:media.duration};}
+      if(source.provider!=='twitch'||source.kind!=='clip')throw new AppError('This platform video download is not available. Upload your downloaded file instead. Live streams are not supported.',409,'PLATFORM_IMPORT_UNAVAILABLE');
+      if(!userId)throw new AppError('Sign in to import Twitch clips.',401,'AUTH_REQUIRED');
+      const media=await TwitchImportService.clip(userId,source.id);
+      return {provider:'twitch',normalizedUrl:source.normalizedUrl,title:media.title,duration:media.duration,channel:media.channel,thumbnail:media.thumbnail};
+    }
 
     if (validated.provider === 'youtube') {
       const meta = await this.fetchYouTubeMetadata(validated.normalizedUrl, timeoutMs);
@@ -882,11 +843,7 @@ export class UrlIngestionService {
     let contentType: string | undefined = undefined;
 
     try {
-      const headRes = await fetch(validated.normalizedUrl, {
-        method: 'HEAD',
-        headers: { 'User-Agent': 'VireoClip/1.0 (Media Ingestion; +https://vireoclip.ai)' },
-        signal: AbortSignal.timeout(Math.min(timeoutMs, 5000)),
-      });
+      const headRes = await pinnedPublicMediaFetch(validated.normalizedUrl, AbortSignal.timeout(Math.min(timeoutMs, 5000)), {method:'HEAD'});
       if (headRes.ok) {
         const cl = headRes.headers.get('content-length');
         if (cl) contentLength = parseInt(cl, 10);
@@ -909,8 +866,12 @@ export class UrlIngestionService {
    * High-level workflow orchestrating URL validation, temporary download, FFmpeg probe,
    * R2 upload, source cache seeding, and project database persistence.
    */  public static async ingestUrlToProject(options: IngestUrlOptions): Promise<IngestUrlResult> {
+    // URL acquisition still downloads/probes inline. Until a worker dispatcher
+    // exists, API-only instances must refuse before DNS, cache or media work.
+    if (!runsBackgroundWorkers()) throw new AppError('Video import requires an available processing worker. No source import was started.',503,'PROCESSING_DISPATCH_UNAVAILABLE');
     const { userId, url, title, notes, clipPreferences, startTimeSec, endTimeSec } = options;
     const projectId = options.projectId || crypto.randomUUID();
+    const maxBytes=Math.min(config.maxVideoBytes,Number.isFinite(options.maxBytes)&&Number(options.maxBytes)>0?Number(options.maxBytes):config.maxVideoBytes);
 
     // 1. Server-side URL & SSRF Validation
     const validated = await UrlValidator.validateVideoUrl(url);
@@ -918,6 +879,10 @@ export class UrlIngestionService {
     let tempFile: string | null = null;
     let ytMetaTitle: string | undefined = undefined;
     let ytMeta: YouTubeMetadataResult | undefined = undefined;
+    let acquisitionCacheKey:YouTubeAcquisitionKey|undefined;
+    let reusedAcquisition=false;
+    let uploadAttempt:Awaited<ReturnType<typeof recordUrlImportAttempt>>|undefined;
+    let published=false;
 
     const range =
       startTimeSec !== undefined || endTimeSec !== undefined
@@ -927,10 +892,26 @@ export class UrlIngestionService {
     try {
       let download: { tempFilePath: string; totalBytes: number; contentType: string };
 
-      if (validated.provider === 'youtube') {
+      if(validated.cloudSource){
+        if(range)throw new AppError('Cloud file imports use the complete video. Choose a range after importing.',400,'PLATFORM_IMPORT_RANGE_UNSUPPORTED');
+        download=await downloadCloudVideo(validated.cloudSource,maxBytes,(u,m)=>this.downloadToTempFile(u,m,60000,undefined,true));
+      } else if(validated.streamSource){
+        const source=validated.streamSource;
+        if(source.provider==='kick'){
+          if(range)throw new AppError('Import the completed Kick video before choosing a range.',400,'PLATFORM_IMPORT_RANGE_UNSUPPORTED');
+          const media=await KickImportService.resolve(source);ytMetaTitle=media.title;download=await KickImportService.download(media,maxBytes,(u,m,t,r)=>this.downloadToTempFile(u,m,t,r,true));
+        }else{
+        if(source.provider!=='twitch'||source.kind!=='clip')throw new AppError('This platform video download is not available. Upload your downloaded file instead. Live streams are not supported.',409,'PLATFORM_IMPORT_UNAVAILABLE');
+        if(range)throw new AppError('Twitch clip imports use the complete clip. Choose a range after importing.',400,'PLATFORM_IMPORT_RANGE_UNSUPPORTED');
+        const media=await TwitchImportService.clip(userId,source.id);
+        ytMetaTitle=media.title;
+        download=await this.downloadToTempFile(media.url,maxBytes);
+        }
+      } else if (validated.provider === 'youtube') {
         // YouTube Ingestion Path via yt-dlp
         logger.info(`Starting YouTube video ingestion: ${validated.normalizedUrl} (ID: ${validated.youtubeVideoId}) for project ${projectId}`);
 
+        const acquisitionDeadline=performance.now()+120000;
         // Quick metadata pre-fetch for title, duration bounds, chapters, and auto-genre.
         // A classified AppError here means the video itself is restricted (private, removed,
         // members-only, ...), so fail fast with that reason instead of attempting a download
@@ -956,14 +937,24 @@ export class UrlIngestionService {
           throw new AppError('Video duration exceeds the maximum allowed limit of 2 hours.', 400, 'YOUTUBE_DURATION_TOO_LONG');
         }
 
-        download = await this.downloadYouTubeToTempFile(validated.normalizedUrl, config.maxVideoBytes, 120000, range);
+        // Optional exact-source reuse is admitted only by fresh positive metadata.
+        // Missing/failed metadata never clears a cached private/deleted/live source.
+        if(ytMeta.videoId===validated.youtubeVideoId&&Number.isFinite(ytMeta.duration)&&Number(ytMeta.duration)>0){
+          acquisitionCacheKey={userId,videoId:validated.youtubeVideoId!,startSec:range?.startSec,endSec:range?.endSec,profile:YOUTUBE_SOURCE_FORMAT+'|'+YOUTUBE_SOURCE_FORMAT_SORT+'|duration:'+ytMeta.duration};
+        }
+        const cached=acquisitionCacheKey?await youtubeAcquisitionCache.take(acquisitionCacheKey,true,maxBytes):null;
+        reusedAcquisition=!!cached;
+        const remainingMs=Math.floor(acquisitionDeadline-performance.now());
+        if(remainingMs<=0){if(cached)await fs.promises.unlink(cached.tempFilePath).catch(()=>{});throw toAppError(classifyYouTubeFailure({killed:true,errCode:'ETIMEDOUT'}));}
+        download = cached??await this.downloadYouTubeToTempFile(validated.normalizedUrl, maxBytes, remainingMs, range);
       } else {
         // Direct Public Media URL Path
         logger.info(`Starting secure download for URL: ${validated.hostname} for project ${projectId}`);
-        download = await this.downloadToTempFile(validated.normalizedUrl);
+        download = await this.downloadToTempFile(validated.normalizedUrl,maxBytes);
       }
 
       tempFile = download.tempFilePath;
+      if(download.totalBytes>maxBytes)throw new AppError('Video exceeds your plan file size limit.',400,'FILE_SIZE_EXCEEDED');
 
       // 3. Probe video file with FFmpeg to verify streams and duration
       logger.info(`Probing downloaded video for project ${projectId} (${download.totalBytes} bytes)`);
@@ -978,6 +969,8 @@ export class UrlIngestionService {
         throw new AppError('Video duration exceeds the maximum allowed limit of 2 hours.', 400, 'DURATION_EXCEEDED');
       }
 
+      if(acquisitionCacheKey&&!reusedAcquisition)await youtubeAcquisitionCache.put(acquisitionCacheKey,tempFile,true,download.contentType);
+
       // 4. Upload verified source to Cloudflare R2
       const filename = validated.inferredFilename.endsWith('.mp4')
         ? validated.inferredFilename
@@ -986,24 +979,11 @@ export class UrlIngestionService {
       const mime = download.contentType.includes('video') ? download.contentType : 'video/mp4';
 
       logger.info(`Uploading ingested video to Cloudflare R2: ${key}`);
+      uploadAttempt=await recordUrlImportAttempt(userId,projectId,key,filename,download.totalBytes,mime);
       await uploadFile('source', key, tempFile, download.totalBytes, mime);
 
-      // 5. Seed project source disk cache (vireo-source-cache) so subsequent services get instant cache hit
-      const cacheDir = UrlIngestionService.getSourceCacheDir();
-      try {
-        if (!fs.existsSync(cacheDir)) {
-          fs.mkdirSync(cacheDir, { recursive: true });
-        }
-        const hash = crypto.createHash('sha256').update(key).digest('hex');
-        const cachedFile = path.join(cacheDir, `${hash}.mp4`);
-        fs.copyFileSync(tempFile, cachedFile);
-        logger.info(`Seeded project source cache for ${key} at ${cachedFile}`);
-      } catch (cacheErr: any) {
-        logger.warn('Failed to seed vireo-source-cache', { error: cacheErr.message });
-      }
-
       // 6. Normalize clip preferences and attach auto-genre suggestions
-      let normalizedPrefs = GenreIntelligenceService.normalizePreferences(clipPreferences, notes);
+      let normalizedPrefs = GenreIntelligenceService.normalizePreferences(withNewProjectFraming(clipPreferences||{}), notes);
       // Auto-apply the YouTube-metadata genre suggestion only when the creator did
       // not explicitly choose a genre (missing or the general baseline) — an
       // explicit selection always wins, matching analyze-clips semantics.
@@ -1022,8 +1002,11 @@ export class UrlIngestionService {
 
       // 7. Create Project Record in MongoDB in 'uploaded' state
       const projectTitle = title?.trim() || ytMetaTitle || validated.inferredFilename.replace(/\.[^.]+$/, '') || 'Ingested Video';
+      const createdAt = new Date().toISOString();
       const projectRecord: any = {
         id: projectId,
+        created_at: createdAt,
+        ...(options.creationPlanId ? { retention_policy: createProjectRetention(options.creationPlanId, createdAt) } : {}),
         user_id: userId,
         title: projectTitle.slice(0, 255),
         source_type: 'url',
@@ -1038,6 +1021,7 @@ export class UrlIngestionService {
         height: probe.height,
         clip_preferences: normalizedPrefs,
         notes: String(notes || '').trim().slice(0, 2000),
+        ...(options.subtitleProject ? {...subtitleProjectDefaults(options.subtitleProject.hormoziAllowed),source_filename:filename,updated_at:createdAt} : {}),
       };
 
       if (validated.provider === 'youtube') {
@@ -1056,7 +1040,12 @@ export class UrlIngestionService {
           suggested_genre: ytMeta?.suggestedGenre,
           genre_confidence: ytMeta?.genreConfidence,
           selected_range: range,
+          acquisition_reused: reusedAcquisition,
         };
+      } else if(validated.cloudSource){
+        projectRecord.metadata={source_provider:validated.cloudSource.provider,original_url:validated.cloudSource.normalizedUrl,ingested_at:new Date().toISOString()};
+      } else if(validated.streamSource){
+        projectRecord.metadata={source_provider:validated.streamSource.provider,source_kind:validated.streamSource.kind,platform_video_id:validated.streamSource.id,original_url:validated.normalizedUrl,ingested_at:new Date().toISOString()};
       } else {
         projectRecord.metadata = {
           source_provider: 'direct',
@@ -1067,16 +1056,26 @@ export class UrlIngestionService {
         };
       }
 
-      const { data: createdProject, error: dbErr } = await dataRepository
-        .from('projects')
-        .insert(projectRecord)
-        .select()
-        .single();
+      const quota = options.projectQuota ?? projectQuotaPolicy(await EntitlementService.resolveUserEntitlements(userId));
+      await insertProjectWithinQuota(userId, projectRecord, quota);
+      published=true;
+      try{await finishUrlImportAttempt(uploadAttempt,true);}catch{logger.warn('Published URL import attempt bookkeeping remains unresolved.',{projectId,attemptId:uploadAttempt.id});}
 
-      if (dbErr) {
-        logger.error('Failed to create project record in MongoDB after URL ingestion', { error: dbErr.message });
-        throw new AppError('Failed to save project record in database.', 500, 'DB_ERROR');
+      // 5. Seed project source disk cache (vireo-source-cache) so subsequent services get instant cache hit
+      const cacheDir = UrlIngestionService.getSourceCacheDir();
+      try {
+        if (!fs.existsSync(cacheDir)) {
+          fs.mkdirSync(cacheDir, { recursive: true });
+        }
+        const hash = crypto.createHash('sha256').update(key).digest('hex');
+        const cachedFile = path.join(cacheDir, `${hash}.mp4`);
+        fs.copyFileSync(tempFile, cachedFile);
+        logger.info(`Seeded project source cache for ${key} at ${cachedFile}`);
+      } catch (cacheErr: any) {
+        logger.warn('Failed to seed vireo-source-cache', { error: cacheErr.message });
       }
+
+
 
       return {
         projectId,
@@ -1087,6 +1086,9 @@ export class UrlIngestionService {
         mimeType: mime,
         sourceType: 'url',
       };
+    } catch(error){
+      if(uploadAttempt&&!published)try{await finishUrlImportAttempt(uploadAttempt,false,error);}catch{logger.warn('URL import cleanup outcome is unresolved; attempt retained for review.',{projectId,attemptId:uploadAttempt.id});}
+      throw error;
     } finally {
       // 8. Guarantee temp file cleanup
       if (tempFile) {

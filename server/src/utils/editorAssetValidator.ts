@@ -1,4 +1,6 @@
+import{builtinSoundEffectId}from'../shared/builtinSoundEffectAssets.js';
 import path from 'node:path';
+import{captionEmojiAssetId}from'../shared/captionEmojiAssets.js';
 import os from 'node:os';
 import { AppError } from '../types/index.js';
 import { config } from '../config/index.js';
@@ -43,6 +45,11 @@ export function isAllowedEditorSourcePath(userId: string, value: unknown): boole
   if (typeof value !== 'string') return false;
   const v = value.trim();
   if (!v) return true;
+  if(captionEmojiAssetId(v)||builtinSoundEffectId(v))return true;
+  // Check before the user-scoped storage prefix: an apparent own-user key
+  // must not bypass traversal/protocol guards. Backslashes and controls are
+  // ambiguous across filesystem, URL and FFmpeg input handling.
+  if (/[\u0000-\u001f\u007f\\]/.test(v)) return false;
 
   // Remote assets: HTTPS on an allowlisted host only.
   if (/^https?:\/\//i.test(v)) {
@@ -58,13 +65,14 @@ export function isAllowedEditorSourcePath(userId: string, value: unknown): boole
     return getEditorAssetHostAllowlist().has(host);
   }
 
+  // Non-HTTP URI schemes must never fall through as local filenames.
+  if (v.includes(':')) return false;
+  if (v.includes('..') || /%(?:2e|2f|5c)/i.test(v)) return false;
+
   // Storage keys are user-scoped; another user's key is never legal.
   if (v.startsWith('users/')) {
     return v.startsWith(`users/${userId}/`);
   }
-
-  // Path traversal is never acceptable.
-  if (v.includes('..')) return false;
 
   // Absolute paths: only the server-managed temp area (overlay cache).
   if (path.isAbsolute(v)) {
@@ -93,6 +101,23 @@ export async function validateEditorSourcePath(userId: string, value: unknown): 
       await UrlValidator.checkSsrf(host);
     }
   }
+}
+
+export function isAllowedClientEditorSourcePath(userId: string, value: unknown): boolean {
+  if (!isAllowedEditorSourcePath(userId, value)) return false;
+  if (value == null || (typeof value === 'string' && !value.trim())) return true;
+  const v = (value as string).trim();
+  if(captionEmojiAssetId(v)||builtinSoundEffectId(v))return true;
+  // Client requests carry storage references or remote CDN assets, never a
+  // server filesystem capability. Generated local assets use the internal path.
+  return v.startsWith(`users/${userId}/`) || /^https:\/\//i.test(v);
+}
+
+export async function validateClientEditorSourcePath(userId: string, value: unknown): Promise<void> {
+  if (!isAllowedClientEditorSourcePath(userId, value)) {
+    throw new AppError('Editor item source must be an owned storage key or approved HTTPS asset.', 400, 'EDITOR_SOURCE_NOT_ALLOWED');
+  }
+  await validateEditorSourcePath(userId, value);
 }
 
 /**

@@ -1,3 +1,5 @@
+import {framingStrategyState} from '../../lib/framingStrategyState';
+import {effectiveContentLayout, type ContentFramingDecision} from '../../../server/src/shared/contentFramingDecision';
 import React from 'react';
 import {
   Crop,
@@ -7,6 +9,7 @@ import {
   LayoutTemplate,
 } from 'lucide-react';
 import { EditorProject } from '../../types';
+import { ScenePlanReview, type ScenePlanReviewProps } from './ScenePlanReview';
 import { OUTPUT_TEMPLATES, OutputTemplateId } from '../../../server/src/shared/outputTemplates';
 import { applySocialCardToProject, SOCIAL_CARD_TAG, SocialCardConfig } from '../../../server/src/shared/socialCard';
 
@@ -18,6 +21,8 @@ interface ScreencastConfigEdit {
 }
 
 interface FramingWorkspacePanelProps {
+  contentFramingDecision?: ContentFramingDecision | null;
+  persistedLayoutMode?: string | null;
   project: EditorProject;
   showSafeGuides: boolean;
   onToggleSafeGuides: () => void;
@@ -27,10 +32,15 @@ interface FramingWorkspacePanelProps {
   onUpdateSplitAnchors?: (anchors: { speaker1X: number; speaker2X: number }) => void;
   onUpdateScreencast?: (patch: ScreencastConfigEdit) => void;
   onUpdateProject: (updater: (prev: EditorProject) => EditorProject) => void;
+  /** Actual current analysis execution receipt, not environment capability. */
+  measuredCapabilities?: import('../../../server/src/shared/measuredReframeCapabilities').MeasuredReframeCapabilities|null;
+  /** Stored per-scene plan review + explicit single-scene Apply. */
+  scenePlan?: Omit<ScenePlanReviewProps, 'project'> | null;
 }
 
 export const FramingWorkspacePanel: React.FC<FramingWorkspacePanelProps> = ({
   project,
+  contentFramingDecision = null,
   showSafeGuides,
   onToggleSafeGuides,
   onUpdateCropMode,
@@ -39,18 +49,22 @@ export const FramingWorkspacePanel: React.FC<FramingWorkspacePanelProps> = ({
   onUpdateSplitAnchors,
   onUpdateScreencast,
   onUpdateProject: _onUpdateProject,
+  scenePlan = null,
+  measuredCapabilities = null,
+  persistedLayoutMode = null,
 }) => {
   // Read active framing mode from video track or default to smart
   const videoTrack = project.tracks.find((t) => t.type === 'VIDEO');
   const videoItem = videoTrack?.items[0];
-  const activeCropMode = (videoItem as any)?.crop_mode || 'smart';
+  const strategyState=framingStrategyState(project);
+  const activeCropMode=strategyState.mode;
   // Fill/fit/blur state comes from the same channel the export compiler and the
   // preview toolbar toggle use (item.crop), with legacy crop_mode as fallback so
   // the panel and the toolbar always agree, including after save/reopen/undo.
   const activeFillMode: 'fill' | 'fit' | 'blur' = videoItem?.crop?.mode
     ? (videoItem.crop.mode === 'fit' ? 'fit' : videoItem.crop.mode === 'blur' ? 'blur' : 'fill')
     : ((videoItem as any)?.crop_mode === 'fit' ? 'fit' : 'fill');
-  const activeLayoutMode = (videoItem as any)?.layout_mode || 'track';
+  const activeLayoutMode = effectiveContentLayout(videoItem,contentFramingDecision,persistedLayoutMode);
   const screencastCfg = ((videoItem as any)?.crop_config?.screencast || {}) as ScreencastConfigEdit;
   // Split speaker anchors: persisted picks win; otherwise the symmetric
   // defaults the export filter uses (EditorShell seeds measured analysis
@@ -105,17 +119,34 @@ export const FramingWorkspacePanel: React.FC<FramingWorkspacePanelProps> = ({
       {/* Social card chrome: creator name + @handle corner overlay (TEXT channel) */}
       <SocialCardSection project={project} onUpdateProject={_onUpdateProject} />
 
+      {contentFramingDecision && (
+        <div className="rounded-lg border border-violet-400/20 bg-violet-500/5 p-3 space-y-1">
+          <div className="font-medium text-white">Experimental auto framing</div>
+          <div>{contentFramingDecision.genre.replace(/_/g,' ')} / {contentFramingDecision.policy.replace(/_/g,' ')}</div>
+          {contentFramingDecision.reasons.map((reason,i)=><p key={i} className="text-[11px] text-neutral-300">{reason}</p>)}
+          {contentFramingDecision.uncertainties.map((reason,i)=><p key={i} className="text-[10px] text-amber-200/80">{reason}</p>)}
+          <p className="text-[10px] text-neutral-400">One frame size for the clip. Manual layout choices take priority.</p>
+        </div>
+      )}
+      {measuredCapabilities && <div data-testid="measured-analysis-capabilities" className="rounded-lg border border-white/10 p-3 text-[10px] text-neutral-400">
+        <p>Measured {measuredCapabilities.sample_count} frames: faces in {measuredCapabilities.face_sample_count}, bodies in {measuredCapabilities.person_sample_count}{measuredCapabilities.person_detector==='not-configured'?' (body detector not configured)':''}.</p>
+        <p>Human vs animation and active speakers were not checked. Missing detections do not mean absent subjects.</p>
+      </div>}
+      {scenePlan && <ScenePlanReview project={project} {...scenePlan} />}
       {/* Reframe & Crop Modes */}
       <div>
         <label className="text-[11px] font-semibold text-neutral-400 uppercase tracking-wider block mb-2">
           Framing Strategy
         </label>
+        <p data-testid="framing-strategy-scope" className="text-[10px] text-neutral-400 mb-2">{activeCropMode==='mixed'?'Mixed scene framing. ':activeCropMode==='review'?'Scene framing needs review. ':activeCropMode==='manual'?'Manual scene framing. ':''}Changes apply to unlocked video items. {strategyState.locked>0?`${strategyState.locked} locked video item${strategyState.locked===1?' is':'s are'} kept unchanged.`:''}</p>
         <div className="grid grid-cols-2 gap-2">
           {/* Smart Reframe */}
           <button
             type="button"
             onClick={() => onUpdateCropMode('smart')}
-            className={`p-3 rounded-xl border text-left transition ${
+            disabled={strategyState.editable===0}
+            aria-pressed={activeCropMode==='smart'}
+            className={`p-3 rounded-xl border text-left transition disabled:opacity-40 disabled:cursor-not-allowed ${
               activeCropMode === 'smart'
                 ? 'bg-violet-500/15 border-violet-500/40 text-violet-200 ring-1 ring-violet-500/30'
                 : 'bg-vc-canvas border-white/[0.06] hover:border-white/20 text-neutral-300'
@@ -126,7 +157,7 @@ export const FramingWorkspacePanel: React.FC<FramingWorkspacePanelProps> = ({
               <span>Smart Reframe</span>
             </div>
             <div className="text-[10px] text-neutral-400 mt-1 leading-tight">
-              AI speaker face & motion tracking across cuts
+              Use stored automatic framing for unlocked video items. Replaces their manual crops, layouts and subject tracking.
             </div>
           </button>
 
@@ -134,7 +165,9 @@ export const FramingWorkspacePanel: React.FC<FramingWorkspacePanelProps> = ({
           <button
             type="button"
             onClick={() => onUpdateCropMode('center')}
-            className={`p-3 rounded-xl border text-left transition ${
+            disabled={strategyState.editable===0}
+            aria-pressed={activeCropMode==='center'}
+            className={`p-3 rounded-xl border text-left transition disabled:opacity-40 disabled:cursor-not-allowed ${
               activeCropMode === 'center'
                 ? 'bg-white/[0.12] border-white/40 text-white ring-1 ring-white/20'
                 : 'bg-vc-canvas border-white/[0.06] hover:border-white/20 text-neutral-300'
@@ -145,7 +178,7 @@ export const FramingWorkspacePanel: React.FC<FramingWorkspacePanelProps> = ({
               <span>Center Fill</span>
             </div>
             <div className="text-[10px] text-neutral-400 mt-1 leading-tight">
-              Fixed center crop filling stage dimensions
+              Fixed center crop for unlocked video items. Resets their crop focus and zoom.
             </div>
           </button>
         </div>

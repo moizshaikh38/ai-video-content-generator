@@ -1,4 +1,6 @@
 import waitlistRoutes from './waitlistRoutes.js';
+import liveCaptureRoutes from './liveCaptureRoutes.js';
+import importRoutes from './importRoutes.js';
 import { Router } from 'express';
 import healthRoutes from './healthRoutes.js';
 import authRoutes from './authRoutes.js';
@@ -29,6 +31,7 @@ import { getProfiles, saveProfiles, getCreatorProfile, updateCreatorProfile } fr
 const apiRouter = Router();
 
 apiRouter.use('/', healthRoutes);
+apiRouter.use('/', waitlistRoutes);
 apiRouter.use('/', authRoutes);
 apiRouter.get('/profiles/me', requireAuth, asyncHandler(getProfiles));
 apiRouter.put('/profiles/me', requireAuth, asyncHandler(saveProfiles));
@@ -40,6 +43,8 @@ apiRouter.use('/elements', elementsRoutes);
 apiRouter.use('/billing', billingRoutes);
 apiRouter.use('/credits', creditRoutes);
 apiRouter.use('/support', supportRoutes);
+apiRouter.use('/imports', importRoutes);
+apiRouter.use('/live-captures', liveCaptureRoutes);
 apiRouter.use('/social', socialRoutes);
 apiRouter.use('/publishing', publishingRoutes);
 apiRouter.use('/analytics', analyticsRoutes);
@@ -57,5 +62,4 @@ apiRouter.use('/payments', paymentRoutes);
 apiRouter.use('/mcp', mcpRoutes);
 apiRouter.use('/subtitles', subtitleRoutes);
 
-apiRouter.use(waitlistRoutes);
 export default apiRouter;

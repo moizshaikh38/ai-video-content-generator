@@ -1,3 +1,4 @@
+import {normalizeProviderTiming} from './providerTiming.js';
 import { config } from '../../config/index.js';
 import { logger } from '../../utils/logger.js';
 import { TranscriptionProvider } from './transcriptionProvider.js';
@@ -47,7 +48,9 @@ export class GroqTranscriptionProvider implements TranscriptionProvider {
     );
 
     const formData = new FormData();
-    const blob = new Blob([audioBuffer], { type: mimeType });
+    // Copy only this Buffer view's bytes into an ArrayBuffer-backed view.
+    // Buffer may wrap SharedArrayBuffer, which is not a valid typed BlobPart.
+    const blob = new Blob([new Uint8Array(audioBuffer)], { type: mimeType });
     formData.append('file', blob, fileName);
     formData.append('model', GROQ_MODEL);
     formData.append('response_format', 'verbose_json');
@@ -123,35 +126,11 @@ export class GroqTranscriptionProvider implements TranscriptionProvider {
       );
     }
 
-    const rawSegments = Array.isArray(result?.segments) ? result.segments : [];
-    const segments: NormalizedTranscriptSegment[] = rawSegments
-      .map((seg: any) => ({
-        start: Number(seg.start ?? 0),
-        end: Number(seg.end ?? 0),
-        text: String(seg.text ?? '').trim(),
-      }))
-      .filter((seg: NormalizedTranscriptSegment) => seg.text.length > 0 || seg.end > seg.start);
-
-    // Extract real word timestamps if returned by provider
-    const rawWords = Array.isArray(result?.words)
-      ? result.words
-      : rawSegments.flatMap((s: any) => (Array.isArray(s?.words) ? s.words : []));
-
-    const words: NormalizedTranscriptWord[] = rawWords
-      .map((w: any) => {
-        const start = Number(w.start ?? 0);
-        const rawEnd = Number(w.end ?? 0);
-        const end = rawEnd > start ? rawEnd : Number((start + 0.05).toFixed(3));
-        return {
-          word: String(w.word || w.text || '').trim(),
-          start: Number(start.toFixed(3)),
-          end: Number(end.toFixed(3)),
-        };
-      })
-      .filter((w: NormalizedTranscriptWord) => w.word.length > 0 && w.end > w.start);
+    const {segments,words,timingIssues} = normalizeProviderTiming(result);
 
     const durationSeconds = typeof result?.duration === 'number' ? result.duration : null;
-    const language = typeof result?.language === 'string' ? result.language : 'en';
+    // Missing language is unknown evidence, not detected English.
+    const language = typeof result?.language === 'string' ? result.language.trim() : '';
 
     logger.info(
       `[Groq] Successfully transcribed audio: ${segments.length} segments, ${words.length} words, duration: ${durationSeconds}s, language: ${language}`
@@ -161,8 +140,10 @@ export class GroqTranscriptionProvider implements TranscriptionProvider {
       text,
       language,
       durationSeconds,
+      provenance: {provider:'groq',model:GROQ_MODEL,requested_language:options?.language},
       segments,
       words,
+      timingIssues,
     };
   }
 }

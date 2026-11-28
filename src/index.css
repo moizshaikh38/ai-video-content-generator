@@ -1,14 +1,29 @@
-/* Bundled editor fonts (SIL OFL 1.1, licenses under /fonts/*/OFL.txt).
-   The pro export burns text with these exact files via drawtext fontfile=,
-   so the preview and the export render the same letterforms and weights. */
-@font-face { font-family: 'Montserrat'; font-style: normal; font-weight: 400; font-display: swap; src: url('/fonts/montserrat/Montserrat-Regular.woff2') format('woff2'), url('/fonts/montserrat/Montserrat-Regular.ttf') format('truetype'); }
-@font-face { font-family: 'Montserrat'; font-style: normal; font-weight: 600; font-display: swap; src: url('/fonts/montserrat/Montserrat-Medium.woff2') format('woff2'), url('/fonts/montserrat/Montserrat-Medium.ttf') format('truetype'); }
-@font-face { font-family: 'Montserrat'; font-style: normal; font-weight: 700; font-display: swap; src: url('/fonts/montserrat/Montserrat-Bold.woff2') format('woff2'), url('/fonts/montserrat/Montserrat-Bold.ttf') format('truetype'); }
-@font-face { font-family: 'Montserrat'; font-style: normal; font-weight: 900; font-display: swap; src: url('/fonts/montserrat/Montserrat-Black.woff2') format('woff2'), url('/fonts/montserrat/Montserrat-Black.ttf') format('truetype'); }
-@font-face { font-family: 'Inter'; font-style: normal; font-weight: 400; font-display: swap; src: url('/fonts/inter/Inter-Regular.woff2') format('woff2'), url('/fonts/inter/Inter-Regular.ttf') format('truetype'); }
-@font-face { font-family: 'Inter'; font-style: normal; font-weight: 600; font-display: swap; src: url('/fonts/inter/Inter-SemiBold.woff2') format('woff2'), url('/fonts/inter/Inter-SemiBold.ttf') format('truetype'); }
-@font-face { font-family: 'Inter'; font-style: normal; font-weight: 700; font-display: swap; src: url('/fonts/inter/Inter-Bold.woff2') format('woff2'), url('/fonts/inter/Inter-Bold.ttf') format('truetype'); }
-@font-face { font-family: 'Inter'; font-style: normal; font-weight: 900; font-display: swap; src: url('/fonts/inter/Inter-Black.woff2') format('woff2'), url('/fonts/inter/Inter-Black.ttf') format('truetype'); }
+@font-face { font-family: 'Komika Axis'; font-style: normal; font-weight: 400; font-display: swap; src: url('../server/assets/fonts/komika-axis/KOMIKAX_.ttf') format('truetype'); }
+@font-face { font-family: 'Bangers'; font-style: normal; font-weight: 400; font-display: swap; src: url('../server/assets/fonts/bangers/Bangers-Regular.ttf') format('truetype'); }
+@font-face { font-family: 'Poppins'; font-style: normal; font-weight: 700; font-display: swap; src: url('../server/assets/fonts/poppins/Poppins-Bold.ttf') format('truetype'); }
+@font-face { font-family: 'Montserrat'; font-style: normal; font-weight: 800; font-display: swap; src: url('../server/assets/fonts/montserrat/Montserrat-ExtraBold.ttf') format('truetype'); }
+@font-face { font-family: 'Lemon'; font-style: normal; font-weight: 400; font-display: swap; src: url('../server/assets/fonts/lemon/Lemon-Regular.ttf') format('truetype'); }
+@font-face { font-family: 'Cal Sans'; font-style: normal; font-weight: 400; font-display: swap; src: url('../server/assets/fonts/cal-sans/CalSans-Regular.ttf') format('truetype'); }
+@font-face { font-family: 'Bungee'; font-style: normal; font-weight: 400; font-display: swap; src: url('../server/assets/fonts/bungee/Bungee-Regular.ttf') format('truetype'); }
+@font-face { font-family: 'Figtree'; font-style: normal; font-weight: 600; font-display: swap; src: url('../server/assets/fonts/figtree/Figtree-SemiBold.ttf') format('truetype'); }
+@font-face { font-family: 'JetBrains Mono'; font-style: normal; font-weight: 700; font-display: swap; src: url('../server/assets/fonts/jetbrains-mono/JetBrainsMono-Bold.ttf') format('truetype'); }
+@font-face { font-family: 'League Spartan'; font-style: normal; font-weight: 400; font-display: swap; src: url('../server/assets/fonts/league-spartan/LeagueSpartan-Regular.ttf') format('truetype'); }
+/* These preview faces use the committed font files also available to export.
+   Each source family retains its own license beside its files; Komika Axis
+   uses the included Apostrophic Labs license. Font loading alone does not
+   establish matching export face selection, weight, layout or sizing. */
+@font-face { font-family: 'Montserrat'; font-style: normal; font-weight: 400; font-display: swap; src: url('../server/assets/fonts/montserrat/Montserrat-Regular.ttf') format('truetype'); }
+@font-face { font-family: 'Montserrat'; font-style: normal; font-weight: 600; font-display: swap; src: url('../server/assets/fonts/montserrat/Montserrat-Medium.ttf') format('truetype'); }
+@font-face { font-family: 'Montserrat'; font-style: normal; font-weight: 700; font-display: swap; src: url('../server/assets/fonts/montserrat/Montserrat-Bold.ttf') format('truetype'); }
+@font-face { font-family: 'Montserrat'; font-style: normal; font-weight: 900; font-display: swap; src: url('../server/assets/fonts/montserrat/Montserrat-Black.ttf') format('truetype'); }
+@font-face { font-family: 'Inter'; font-style: normal; font-weight: 400; font-display: swap; src: url('../server/assets/fonts/inter/Inter-Regular.ttf') format('truetype'); }
+@font-face { font-family: 'Inter'; font-style: normal; font-weight: 600; font-display: swap; src: url('../server/assets/fonts/inter/Inter-SemiBold.ttf') format('truetype'); }
+@font-face { font-family: 'Inter'; font-style: normal; font-weight: 700; font-display: swap; src: url('../server/assets/fonts/inter/Inter-Bold.ttf') format('truetype'); }
+@font-face { font-family: 'Inter'; font-style: normal; font-weight: 900; font-display: swap; src: url('../server/assets/fonts/inter/Inter-Black.ttf') format('truetype'); }
+@font-face { font-family: 'Sora'; font-style: normal; font-weight: 400; font-display: swap; src: url('/fonts/sora/Sora-Regular.woff2') format('woff2'), url('/fonts/sora/Sora-Regular.ttf') format('truetype'); }
+@font-face { font-family: 'Sora'; font-style: normal; font-weight: 600; font-display: swap; src: url('/fonts/sora/Sora-SemiBold.woff2') format('woff2'), url('/fonts/sora/Sora-SemiBold.ttf') format('truetype'); }
+@font-face { font-family: 'Sora'; font-style: normal; font-weight: 700; font-display: swap; src: url('/fonts/sora/Sora-Bold.woff2') format('woff2'), url('/fonts/sora/Sora-Bold.ttf') format('truetype'); }
+@font-face { font-family: 'Sora'; font-style: normal; font-weight: 800; font-display: swap; src: url('/fonts/sora/Sora-ExtraBold.woff2') format('woff2'), url('/fonts/sora/Sora-ExtraBold.ttf') format('truetype'); }
 
 @tailwind base;
 @tailwind components;
@@ -546,4 +561,308 @@ select { padding-right: 1.75rem; }
 .mv-cv-auto {
   content-visibility: auto;
   contain-intrinsic-size: auto 320px;
+}
+
+/* Configure keeps visual grouping at panel level, not a box around every field. */
+.compact-clip-settings > .p-3 { padding:0; background:transparent; border-radius:0; }
+.compact-clip-settings .settings-help summary { color:var(--vc-text-muted); }
+.compact-clip-settings .settings-help[open] { grid-column:span 1; }
+.clean-configure-panel .compact-clip-settings > .border { border-color:rgba(255,255,255,.07); }
+
+/* Mobile: flatten the Configure panel chrome (grey card) so fields sit on the
+   page background, matching the approved flattened Video Projects direction.
+   Desktop panel appearance is unchanged. */
+/* Clean look app-wide: Settings section cards sit on the page background. */
+.settings-page .bg-card {
+  background: transparent;
+  box-shadow: none;
+}
+.clean-configure-panel.vireo-dash-glass {
+  background: transparent;
+  box-shadow: none;
+  border-color: transparent;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+@media (max-width: 639px) {
+  .clean-configure-panel.vireo-dash-glass {
+    background: transparent;
+    box-shadow: none;
+    border-radius: 0;
+    padding-left: 0;
+    padding-right: 0;
+  }
+
+  /* Settings: flatten grey section cards on mobile; section headers with
+     bottom borders keep the purposeful grouping. Desktop unchanged. */
+  .settings-page .bg-card {
+    background: transparent;
+    box-shadow: none;
+    border-radius: 0;
+    padding-left: 0;
+    padding-right: 0;
+  }
+}
+
+/* ─── Mobile foundations (max-width: 639px, Tailwind `sm` breakpoint floor) ───
+   Guard rails for small touch screens. Element-level rules only fill gaps:
+   utility classes (h-*, text-*) still win, so desktop styling is untouched. */
+html {
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+  /* Sticky app header is 64-68px: keep focused fields and anchor targets clear of it. */
+  scroll-padding-top: 88px;
+}
+body {
+  -webkit-tap-highlight-color: transparent;
+}
+@media (max-width: 639px) {
+  /* Stop iOS focus auto-zoom on small fields that miss the shared
+     Input/Select/Textarea components (those already go 16px on mobile). */
+  input:not([type='checkbox']):not([type='radio']):not([type='range']):not([type='color']),
+  select,
+  textarea {
+    font-size: 16px;
+  }
+  /* Generic buttons without sizing classes stay tappable. */
+  button:not([class*='h-']) {
+    min-height: 40px;
+  }
+  /* Bare checkboxes/radios without size classes stay tappable. */
+  input[type='checkbox']:not([class*='size-']):not([class*='w-']),
+  input[type='radio']:not([class*='size-']):not([class*='w-']) {
+    width: 18px;
+    height: 18px;
+  }
+  /* Long unbroken strings (URLs, ids) must not force horizontal page scroll. */
+  body {
+    overflow-x: clip;
+    overflow-wrap: break-word;
+  }
+}
+/* Respect device safe areas on fixed chrome (notch / home indicator). */
+.safe-area-b {
+  padding-bottom: max(env(safe-area-inset-bottom), 0.5rem);
+}
+.safe-area-t {
+  padding-top: max(env(safe-area-inset-top), 0.5rem);
+}
+
+/* Editor: 40px+ tap targets in the dense timeline toolbar and transport on
+   phones only; desktop density is unchanged. */
+@media (max-width: 639px) {
+  .vc-timeline-toolbar button,
+  .vc-transport button {
+    min-width: 40px;
+    min-height: 40px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .vc-timeline-toolbar button > svg,
+  .vc-transport button > svg {
+    width: 16px;
+    height: 16px;
+  }
+  .vc-timeline-toolbar input[type='range'] {
+    height: 24px;
+    background: transparent;
+  }
+  .vc-timeline-toolbar input[type='range']::-webkit-slider-runnable-track {
+    height: 6px;
+    border-radius: 9999px;
+    background: #272727;
+  }
+  .vc-timeline-toolbar input[type='range']::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    width: 16px;
+    height: 16px;
+    border-radius: 9999px;
+    background: #fff;
+    margin-top: -5px;
+  }
+  .vc-timeline-toolbar input[type='range']::-moz-range-track {
+    height: 6px;
+    border-radius: 9999px;
+    background: #272727;
+  }
+  .vc-timeline-toolbar input[type='range']::-moz-range-thumb {
+    width: 16px;
+    height: 16px;
+    border: none;
+    border-radius: 9999px;
+    background: #fff;
+  }
+  .vc-framing-tools button,
+  .vc-framing-tools [role='button'] {
+    min-width: 40px;
+    min-height: 40px;
+    align-items: center;
+    justify-content: center;
+  }
+  .vc-editor-topbar button {
+    min-height: 40px;
+    align-items: center;
+    justify-content: center;
+  }
+  .vireo-footer-col ul a {
+    display: inline-flex;
+    align-items: center;
+    min-height: 32px;
+  }
+}
+
+/* Phones in landscape: height is the constraint once width passes md.
+   Mirror the same touch sizing so the editor stays usable at e.g. 844x390. */
+@media (max-height: 600px) and (max-width: 1023.9px) {
+  .vc-timeline-toolbar button,
+  .vc-transport button {
+    min-width: 40px;
+    min-height: 40px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .vc-timeline-toolbar button > svg,
+  .vc-transport button > svg {
+    width: 16px;
+    height: 16px;
+  }
+  .vc-timeline-toolbar input[type='range'] {
+    height: 24px;
+    background: transparent;
+  }
+  .vc-timeline-toolbar input[type='range']::-webkit-slider-runnable-track {
+    height: 6px;
+    border-radius: 9999px;
+    background: #272727;
+  }
+  .vc-timeline-toolbar input[type='range']::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    width: 16px;
+    height: 16px;
+    border-radius: 9999px;
+    background: #fff;
+    margin-top: -5px;
+  }
+  .vc-timeline-toolbar input[type='range']::-moz-range-track {
+    height: 6px;
+    border-radius: 9999px;
+    background: #272727;
+  }
+  .vc-timeline-toolbar input[type='range']::-moz-range-thumb {
+    width: 16px;
+    height: 16px;
+    border: none;
+    border-radius: 9999px;
+    background: #fff;
+  }
+  .vc-framing-tools button,
+  .vc-framing-tools [role='button'] {
+    min-width: 40px;
+    min-height: 40px;
+    align-items: center;
+    justify-content: center;
+  }
+  .vc-editor-topbar button {
+    min-width: 36px;
+    min-height: 40px;
+    align-items: center;
+    justify-content: center;
+  }
+  .vireo-footer-col ul a {
+    display: inline-flex;
+    align-items: center;
+    min-height: 32px;
+  }
+}
+
+/* Landscape phones: keep the framing bar to one compact scrollable row so the
+   preview retains height; controls stay tappable via 40px min-width. */
+@media (max-height: 600px) and (max-width: 1023.9px) {
+  .vc-framing-tools {
+    flex-wrap: nowrap !important;
+    overflow-x: auto;
+    justify-content: flex-start !important;
+    padding-top: 2px;
+    padding-bottom: 2px;
+    gap: 6px;
+    scrollbar-width: none;
+  }
+  .vc-framing-tools button,
+  .vc-framing-tools [role='button'] {
+    min-height: 34px;
+    padding-top: 2px;
+    padding-bottom: 2px;
+  }
+}
+
+@media (max-height: 600px) and (max-width: 1023.9px) {
+  .vc-framing-tools > * {
+    flex-shrink: 0;
+  }
+}
+
+/* Short landscape: cap the expanded timeline so a meaningful preview survives while editing.
+   Inline height (140-450px from the resize handle) is capped only in this context; tracks scroll internally. */
+@media (max-height: 600px) and (max-width: 1023.9px) {
+  .vc-timeline-root {
+    max-height: 44vh;
+  }
+}
+
+/* Configure action row: desktop keeps the full panel and pinned Generate. */
+@media (min-width: 640px) {
+  .cfg-summary { display: none; }
+  .cfg-actions .cfg-cost { display: none; }
+  .cfg-actions .cfg-ready-text { display: none; }
+  .cfg-actions button { pointer-events: auto; }
+  /* Desktop: Generate stays pinned to the bottom while scrolling, then rests in its normal footer spot. */
+  .cfg-actions {
+    position: sticky;
+    bottom: 0;
+    z-index: 25;
+    background: transparent;
+    border: 0;
+    pointer-events: none;
+    justify-content: flex-end;
+    padding-top: 0.75rem;
+    padding-bottom: 0.75rem;
+  }
+}
+@media (max-width: 639.98px) {
+  /* Approved mobile bar: opaque black tray, Est. cost pill above the button
+     (approved mobile reference); no content shows through. */
+  .cfg-actions {
+    position: sticky;
+    bottom: 0;
+    z-index: 25;
+    background: #050508;
+    border: 0;
+    pointer-events: none;
+    margin: 0 -1rem;
+    padding: 0.6rem 1rem calc(0.6rem + env(safe-area-inset-bottom));
+  }
+  .cfg-actions .cfg-ready-text { display: none; }
+  .cfg-actions button { pointer-events: auto; }
+  .cfg-actions .cfg-cost {
+    background: rgba(0, 0, 0, 0.82);
+    border-radius: 9999px;
+    padding: 0.15rem 0.6rem;
+  }
+  .cfg-actions .cfg-btn-cost { display: none; }
+}
+@media (min-width: 640px) {
+  .cfg-actions .cfg-btn-cost { display: none; }
+}
+
+/* Clean black look inside the signed-in app: content panels sit on the page
+   background with a hairline boundary. Inputs, buttons, clip thumbnail cards and
+   the editor are not touched. */
+.app-flat-surfaces :is(.rounded-xl, .rounded-2xl, .rounded-3xl):is(.bg-vc-surface1, .bg-vc-surface1\/80, .bg-vc-surface1\/90, .bg-zinc-900\/90, .bg-zinc-900\/80, .bg-zinc-900\/60, .bg-zinc-950\/80):not(.mv-cv-auto):not(button):not(input):not(select):not(textarea) {
+  background: transparent;
+  box-shadow: none;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
 }

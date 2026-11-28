@@ -1,9 +1,17 @@
+import {runsBackgroundWorkers,subtitleBurnDispatchEnabled} from './runtimePolicy.js';
+import {assFontsDirArg} from './editorFontFiles.js';
+import {subtitleRenderCues} from '../shared/subtitleWordClockReview.js';
+import {subtitleBurnIdentity,subtitleBurnCurrent,subtitleBurnInvalidation} from '../shared/subtitleBurnIdentity.js';
+import {transcriptReviewCode} from '../shared/transcriptReviewErrors.js';
+import {insertProjectWithinQuota, projectQuotaPolicy} from '../db/repositories/projectQuotaRepository.js';
+import {subtitleProjectDefaults} from '../shared/subtitleProjectDefaults.js';
+import {workLifecycle} from './queue/workLifecycle.js';
+import {assertTranscriptReusable} from './transcriptSourceBindingService.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
-import { promisify } from 'node:util';
-import { execFile } from 'node:child_process';
+import {supervisedExecFile} from './queue/supervisedExecFile.js';
 import ffmpegStatic from 'ffmpeg-static';
 import { dataRepository, ownerContext } from '../db/repositories/dataRepository.js';
 import { CaptionService } from './captionService.js';
@@ -12,7 +20,7 @@ import { ClipRenderService } from './clipRenderService.js';
 import { processProjectVideo } from './videoProcessingService.js';
 import { signObjectGet, uploadFile } from './objectStorageService.js';
 import { logger } from '../utils/logger.js';
-import { getMongoDb } from '../db/mongoClient.js';
+import { getMongoDb,getMongoClient } from '../db/mongoClient.js';
 import { CreditWalletService } from './creditWalletService.js';
 import { CreditPricingService } from './billing/creditPricingService.js';
 import { EntitlementService } from './entitlementService.js';
@@ -24,10 +32,10 @@ import {
   SubtitleProjectRecord,
 } from '../types/index.js';
 
-const execFileAsync = promisify(execFile);
 const ffmpegBin = (ffmpegStatic as unknown as string) || 'ffmpeg';
 
 export class SubtitleStudioService {
+  private static burnDispatchRunning=false;
   /**
    * Creates a dedicated Subtitle Studio project
    */
@@ -53,36 +61,12 @@ export class SubtitleStudioService {
       source_url: data.source_url || null,
       source_filename: data.source_filename || null,
       video_status: data.source_url ? 'uploaded' : 'uploading',
-      project_type: 'subtitles',
-      subtitle_cues: [],
-      subtitle_style: {
-        preset: EntitlementService.isPresetAllowed(entitlements, 'hormozi') ? 'hormozi' : 'clean',
-        fontFamily: 'Montserrat',
-        fontSize: 54,
-        fontWeight: 'bold',
-        textColor: '#FFFFFF',
-        highlightColor: '#FACC15',
-        boxEnabled: false,
-        position: 'bottom',
-        alignment: 'center',
-      },
-      subtitle_export_status: 'idle',
-      subtitle_export_progress: 0,
+      ...subtitleProjectDefaults(EntitlementService.isPresetAllowed(entitlements, 'hormozi')),
       created_at: now,
       updated_at: now,
     };
 
-    const { data: inserted, error } = await dataRepository
-      .from('projects')
-      .insert(record)
-      .select()
-      .single();
-
-    if (error || !inserted) {
-      logger.error('Failed to create subtitle studio project in database', { userId, error });
-      throw new AppError('Failed to create subtitle project.', 500, 'DB_ERROR');
-    }
-
+    const inserted = await insertProjectWithinQuota(userId, record, projectQuotaPolicy(entitlements));
     return inserted as SubtitleProjectRecord;
   }
 
@@ -138,14 +122,26 @@ export class SubtitleStudioService {
     }
 
     let exportDownloadUrl: string | null = null;
-    let watermarkRerenderRequired = false;
-    if (project.subtitle_export_path) {
+    let watermarkRerenderRequired = false,sourceExportVerified=true;
+    if(project.subtitle_export_path){
+      const entitlements=await EntitlementService.resolveUserEntitlements(userId);
+      watermarkRerenderRequired=Boolean(entitlements.watermarkRequired&&project.is_watermarked===false);
+    }
+    if (project.subtitle_export_path && subtitleBurnCurrent(project)) {
+      const {headObject}=await import('./objectStorageService.js');
+      const {sourceObjectReceiptMatches}=await import('../shared/sourceObjectReceipt.js');
+      try{sourceExportVerified=sourceObjectReceiptMatches((project as any).subtitle_export_source_receipt,project.source_url,await headObject('source',project.source_url));}catch{sourceExportVerified=false;}
       const entitlements = await EntitlementService.resolveUserEntitlements(userId);
       if (entitlements.watermarkRequired && project.is_watermarked === false) {
         watermarkRerenderRequired = true;
         logger.info(`[SubtitleStudio] Clean export download suppressed for downgraded user ${userId} on project ${projectId}`);
-      } else {
+      } else if(sourceExportVerified) {
+      const current=await (await getMongoDb()).collection('projects').findOne({id:projectId,user_id:userId});
+      sourceExportVerified=sourceExportVerified&&!!current&&subtitleBurnCurrent(current)&&
+        current.subtitle_export_identity===project.subtitle_export_identity&&current.subtitle_export_path===project.subtitle_export_path&&
+        current.subtitle_export_run_token===project.subtitle_export_run_token;
         try {
+          if(!sourceExportVerified)throw new Error('Subtitle export settings changed while checking source.');
           exportDownloadUrl = await signObjectGet(
             'clips',
             project.subtitle_export_path,
@@ -164,34 +160,11 @@ export class SubtitleStudioService {
       .eq('user_id', userId)
       .maybeSingle();
 
-    // If project is transcribed but subtitle_cues is empty, initialize them from transcript
-    if (
-      project.video_status === 'transcribed' &&
-      transcript &&
-      (!project.subtitle_cues || project.subtitle_cues.length === 0)
-    ) {
-      try {
-        const duration = Number(project.duration_seconds || transcript.duration_seconds || 86400);
-        const { cues } = CaptionService.extractClipCues(transcript, 0, duration, 0, 0, {
-          maxWordsPerCue: 5,
-          maxCharsPerLine: 36,
-          uppercase: false,
-        });
-        if (cues.length > 0) {
-          await dataRepository
-            .from('projects')
-            .update({ subtitle_cues: cues, updated_at: new Date().toISOString() })
-            .eq('id', projectId)
-            .eq('user_id', userId);
-          project.subtitle_cues = cues;
-        }
-      } catch (err: any) {
-        logger.warn(`Failed to auto-initialize cues from transcript: ${err.message}`);
-      }
-    }
+    // Cue initialization is a processing completion mutation, never a GET side effect.
 
+    const currentProject=project.subtitle_export_status==='ready'&&(!subtitleBurnCurrent(project)||!sourceExportVerified)?{...project,subtitle_export_status:'idle',subtitle_export_progress:0,subtitle_export_stage:'settings_changed'}:project;
     return {
-      project: watermarkRerenderRequired ? ({ ...project, watermark_rerender_required: true } as any) : (project as SubtitleProjectRecord),
+      project: watermarkRerenderRequired ? ({ ...currentProject, watermark_rerender_required: true } as any) : (currentProject as SubtitleProjectRecord),
       previewUrl,
       transcript: transcript || null,
       exportDownloadUrl,
@@ -216,6 +189,7 @@ export class SubtitleStudioService {
       user_id: userId,
     });
     if (directTranscript && (directTranscript.segments?.length || directTranscript.transcript_text)) {
+      await assertTranscriptReusable(directTranscript,sourceUrl || "");
       return directTranscript;
     }
 
@@ -234,7 +208,11 @@ export class SubtitleStudioService {
         });
 
         if (sourceTranscript && (sourceTranscript.segments?.length || sourceTranscript.transcript_text)) {
+          await assertTranscriptReusable(sourceTranscript,sourceUrl || "");
           // Clone to current project for fast subsequent access
+          const session=(await getMongoClient()).startSession();try{await session.withTransaction(async()=>{
+          const target=await db.collection('projects').updateOne({id:projectId,user_id:userId,source_url:sourceUrl,processing_run_token:null,video_status:{$nin:['processing','transcribing']}},{$inc:{processing_write_serial:1}},{session});
+          if(target.matchedCount!==1)throw new AppError('Project changed before transcript reuse.',409,'PROCESSING_ATTEMPT_CHANGED');
           await db.collection('transcripts').updateOne(
             { project_id: projectId, user_id: userId },
             {
@@ -248,12 +226,20 @@ export class SubtitleStudioService {
                 duration_seconds: sourceTranscript.duration_seconds,
                 segments: sourceTranscript.segments,
                 words: sourceTranscript.words,
+                quality_assessment: sourceTranscript.quality_assessment,
+                transcription_provenance: sourceTranscript.transcription_provenance,
+                transcription_timing_issues: sourceTranscript.transcription_timing_issues,
+                provider_segments: (sourceTranscript as any).provider_segments,
+                selection_segmentation: (sourceTranscript as any).selection_segmentation,
+                source_binding: sourceTranscript.source_binding,
+                av_start_offset_sec: sourceTranscript.av_start_offset_sec,
                 created_at: new Date(),
                 updated_at: new Date(),
               },
             },
-            { upsert: true }
+            { upsert: true,session }
           );
+          })}finally{await session.endSession()}
           return sourceTranscript;
         }
       }
@@ -276,11 +262,21 @@ export class SubtitleStudioService {
     creditsCharged: number;
     isReusedTranscript: boolean;
     attemptId: string;
+    completionIsCurrent?:boolean;
   }> {
-    const { project } = await this.getProject(projectId, userId);
+    const { project,transcript } = await this.getProject(projectId, userId);
 
     if (!project.source_url) {
       throw new AppError('Project does not have an uploaded source video yet.', 400, 'SOURCE_VIDEO_MISSING');
+    }
+
+    if(processingAttemptId){const {readProcessingCompletion}=await import('./transcription/processingCompletion.js');const done=await readProcessingCompletion(await getMongoDb(),userId,projectId,project.source_url,processingAttemptId);if(done)return{project:done.project as unknown as SubtitleProjectRecord,cues:done.project.subtitle_cues||[],creditsCharged:done.settledAmount,isReusedTranscript:done.settledAmount===0,attemptId:processingAttemptId,completionIsCurrent:done.completionIsCurrent};}
+
+    // Exact completed-attempt readback above is metadata-only. With no
+    // durable remote dispatcher, API-only instances cannot admit new work,
+    // clone reusable transcripts, or reserve credits for inline processing.
+    if (!runsBackgroundWorkers()) {
+      throw new AppError('Video processing requires an available processing worker. No new processing was started and no credits were reserved.',503,'PROCESSING_DISPATCH_UNAVAILABLE');
     }
 
     // Validate duration against plan entitlement if known
@@ -299,77 +295,17 @@ export class SubtitleStudioService {
 
     const attemptId = processingAttemptId || crypto.randomUUID();
 
+
+
+    // Never reclaim on updated_at age: long provider work may not write metadata.
+    if(['processing','transcribing'].includes(project.video_status)||(project as any).processing_run_token)throw new AppError('Transcription is already in progress. Recovery requires the old worker to be stopped and reconciled.',409,'PROCESSING_ACTIVE');
+
     // Check for existing reusable transcript (0 credits if present)
     const reusableTranscript = await this.findReusableTranscript(userId, projectId, project.source_url);
 
-    if (reusableTranscript) {
-      logger.info(`Reusing existing transcript for Subtitle Studio project ${projectId}`, { userId, projectId });
-      const duration = Number(reusableTranscript.duration_seconds || project.duration_seconds || 86400);
-
-      const { cues: initialCues } = CaptionService.extractClipCues(reusableTranscript, 0, duration, 0, 0, {
-        maxWordsPerCue: 5,
-        maxCharsPerLine: 36,
-        uppercase: false,
-      });
-
-      const now = new Date().toISOString();
-      const updatePayload: Record<string, any> = {
-        subtitle_cues: initialCues,
-        video_status: 'transcribed',
-        duration_seconds: duration,
-        updated_at: now,
-      };
-
-      if (!project.subtitle_style) {
-        updatePayload.subtitle_style = {
-          preset: 'hormozi',
-          fontFamily: 'Montserrat',
-          fontSize: 54,
-          fontWeight: 'bold',
-          textColor: '#FFFFFF',
-          highlightColor: '#FACC15',
-          boxEnabled: false,
-          position: 'bottom',
-          alignment: 'center',
-        };
-      }
-
-      await dataRepository
-        .from('projects')
-        .update(updatePayload)
-        .eq('id', projectId)
-        .eq('user_id', userId);
-
-      // If attemptId was supplied, settle reservation with 0 credits
-      await CreditWalletService.settleReservation(attemptId, 0, {
-        projectId,
-        isReusedTranscript: true,
-        workflow: 'subtitle_studio',
-        duration_seconds: duration,
-      }).catch(() => undefined);
-
-      const { project: updatedProject } = await this.getProject(projectId, userId);
-      return {
-        project: updatedProject,
-        cues: initialCues,
-        creditsCharged: 0,
-        isReusedTranscript: true,
-        attemptId,
-      };
-    }
-
-    // Concurrency check: If already transcribing and not stale
-    if (project.video_status === 'transcribing') {
-      const updatedAt = new Date(project.updated_at || project.created_at).getTime();
-      const isStale = Date.now() - updatedAt > 10 * 60 * 1000;
-      if (!isStale) {
-        throw new AppError('Transcription is already in progress.', 409, 'PROCESSING_ACTIVE');
-      }
-    }
-
     // Calculate provisional cost (1 credit per 15s, rounded up, min 1 credit floor)
     const durationForEstimate = Number(project.duration_seconds) > 0 ? Number(project.duration_seconds) : 60;
-    const creditEstimate = CreditPricingService.calculateCoreProcessingCost(durationForEstimate);
+    const creditEstimate = reusableTranscript?{credits:0}:CreditPricingService.calculateCoreProcessingCost(durationForEstimate);
     const creditsToReserve = creditEstimate.credits;
 
     // Atomically reserve credits
@@ -382,8 +318,9 @@ export class SubtitleStudioService {
       ttlMinutes: 60,
       metadata: {
         projectId,
+        sourceUrl:project.source_url,
         sourceDurationSeconds: project.duration_seconds || null,
-        isReusedTranscript: false,
+        isReusedTranscript: Boolean(reusableTranscript),
         workflow: 'subtitle_studio',
       },
     });
@@ -396,69 +333,38 @@ export class SubtitleStudioService {
       );
     }
 
+    // reserveCredits may return another caller's existing attempt. Do not claim
+    // or release that reservation, even if this request read an idle snapshot.
+    if(creditReservation.idempotent)throw new AppError('Processing attempt already accepted.',409,'PROCESSING_ACTIVE');
+
+    const {claimProjectProcessing,releaseUnadmittedProcessing}=await import('../db/repositories/projectRepository.js');
+    let claimed;try{claimed=await claimProjectProcessing(userId,projectId,project.video_status,new Date(project.updated_at||project.created_at),{attemptId,sourceUrl:project.source_url,previousAttemptId:(project as any).processing_attempt_id??null,previousRunToken:(project as any).processing_run_token??null});}catch(error){await releaseUnadmittedProcessing(userId,projectId,project.source_url,attemptId).catch(()=>undefined);throw error}
+    if(!claimed){await releaseUnadmittedProcessing(userId,projectId,project.source_url,attemptId).catch(()=>undefined);throw new AppError('Video processing has already started or source changed.',409,'PROCESSING_ACTIVE');}
+
     logger.info(`Starting transcription for subtitle project ${projectId}`, { userId, projectId, attemptId, creditsToReserve });
 
     let result;
     try {
       result = await processProjectVideo(projectId, userId, project.source_url, attemptId);
     } catch (procErr: any) {
-      // Safely ensure reservation release if processing failed
-      await CreditWalletService.releaseReservation(attemptId, procErr.message || 'Transcription failed').catch(() => undefined);
+      // The processing service owns admitted failure release. A rejection before
+      // admission may be a duplicate of the rightful worker and cannot release it.
       throw procErr;
     }
 
     if (result.status !== 'transcribed' || !result.transcript) {
-      await CreditWalletService.releaseReservation(attemptId, 'Transcription failed to generate output').catch(() => undefined);
-      throw new AppError(result.error || 'Transcription failed to generate output.', 500, 'TRANSCRIPTION_FAILED');
+      // Processing service owns failure release after admission; do not release a rightful duplicate run here.
+      const reviewCode=transcriptReviewCode(result.reviewCode);
+      throw new AppError(result.error || 'Transcription failed to generate output.', reviewCode?409:500, reviewCode||'TRANSCRIPTION_FAILED');
     }
 
-    const transcript = result.transcript;
-    const duration = Number(project.duration_seconds || transcript.duration_seconds || 86400);
-
-    const { cues: initialCues } = CaptionService.extractClipCues(transcript, 0, duration, 0, 0, {
-      maxWordsPerCue: 5,
-      maxCharsPerLine: 36,
-      uppercase: false,
-    });
-
-    const now = new Date().toISOString();
-    const updatePayload: Record<string, any> = {
-      subtitle_cues: initialCues,
-      video_status: 'transcribed',
-      duration_seconds: duration,
-      updated_at: now,
-    };
-
-    if (!project.subtitle_style) {
-      updatePayload.subtitle_style = {
-        preset: 'hormozi',
-        fontFamily: 'Montserrat',
-        fontSize: 54,
-        fontWeight: 'bold',
-        textColor: '#FFFFFF',
-        highlightColor: '#FACC15',
-        boxEnabled: false,
-        position: 'bottom',
-        alignment: 'center',
-      };
-    }
-
-    await dataRepository
-      .from('projects')
-      .update(updatePayload)
-      .eq('id', projectId)
-      .eq('user_id', userId);
-
-    const actualSettledCredits = CreditPricingService.calculateCoreProcessingCost(duration).credits;
-
-    const { project: updatedProject } = await this.getProject(projectId, userId);
-    return {
-      project: updatedProject,
-      cues: initialCues,
-      creditsCharged: actualSettledCredits,
-      isReusedTranscript: false,
-      attemptId,
-    };
+    // Cues/status were published with settlement while the run token was owned.
+    // This caller is read-only after producer finally clears its token.
+    const db=await getMongoDb();
+    const updatedProject=await db.collection('projects').findOne({id:projectId,user_id:userId,source_url:project.source_url,processing_attempt_id:attemptId,processing_completed_run_token:result.completionRunToken,processing_completed_transcript_id:result.transcript.id,video_status:'transcribed'});
+    const completed=updatedProject??result.completedProject;
+    if(!completed)throw new AppError('Processing completed but its receipt is unavailable. Reload before retrying.',409,'PROCESSING_COMPLETION_REVIEW_REQUIRED');
+    return{completionIsCurrent:Boolean(updatedProject),project:completed as unknown as SubtitleProjectRecord,cues:completed.subtitle_cues||[],creditsCharged:reusableTranscript?0:CreditPricingService.calculateCoreProcessingCost(Number(result.transcript.duration_seconds)).credits,isReusedTranscript:Boolean(reusableTranscript),attemptId};
   }
 
   /**
@@ -473,7 +379,9 @@ export class SubtitleStudioService {
       throw new AppError('Cues must be an array.', 400, 'INVALID_CUES');
     }
 
-    await this.getProject(projectId, userId);
+    const {project,transcript}=await this.getProject(projectId,userId);
+    if(!transcript)throw new AppError('Transcript unavailable for cue binding.',409,'TRANSCRIPT_SOURCE_REVIEW_REQUIRED');
+    await assertTranscriptReusable(transcript,project.source_url||'');
 
     const sanitized: TimedCaptionCue[] = cues
       .map((cue, index) => {
@@ -491,10 +399,12 @@ export class SubtitleStudioService {
           );
         }
 
+        const start=Math.round(rawStart*1000)/1000,end=Math.round(rawEnd*1000)/1000;
+        if(!Number.isFinite(start)||!Number.isFinite(end)||end<=start)throw new AppError(`Cue at index ${index} collapses at millisecond precision. Increase its duration before saving.`,400,'INVALID_TIMESTAMP');
         return {
           id: cue.id || crypto.randomUUID(),
-          start: Math.round(rawStart * 1000) / 1000,
-          end: Math.round(rawEnd * 1000) / 1000,
+          start,
+          end,
           text: CaptionService.sanitizeAssText(String(cue.text || '').trim()),
           words: Array.isArray(cue.words) ? cue.words : undefined,
           position_x: cue.position_x,
@@ -505,14 +415,15 @@ export class SubtitleStudioService {
       })
       .sort((a, b) => a.start - b.start);
 
-    await dataRepository
-      .from('projects')
-      .update({
-        subtitle_cues: sanitized,
-        updated_at: new Date().toISOString(),
-      })
-      .eq('id', projectId)
-      .eq('user_id', userId);
+    const {transcriptContentIdentity}=await import('../shared/transcriptSourceBinding.js');
+    const binding={kind:'manual',sourceUrl:project.source_url,sourceSha256:transcript.source_binding.source_receipt.sha256,transcriptContentSha256:transcriptContentIdentity(transcript)};
+    const db=await getMongoDb(),session=(await getMongoClient()).startSession();
+    try{await session.withTransaction(async()=>{
+      const saved=await db.collection('transcripts').findOne({id:transcript.id,project_id:projectId,user_id:userId},{session});
+      if(!saved||transcriptContentIdentity(saved as any)!==binding.transcriptContentSha256)throw new AppError('Transcript changed while saving cues.',409,'TRANSCRIPT_SOURCE_REVIEW_REQUIRED');
+      const changed=await db.collection('projects').updateOne({id:projectId,user_id:userId,source_url:project.source_url,processing_run_token:null,video_status:'transcribed',processing_completed_transcript_id:(project as any).processing_completed_transcript_id??null},{$set:{subtitle_cues:sanitized,subtitle_cues_binding:binding,...subtitleBurnInvalidation(),updated_at:new Date()}},{session});
+      if(changed.matchedCount!==1)throw new AppError('Project changed while saving cues.',409,'PROCESSING_ATTEMPT_CHANGED');
+    })}finally{await session.endSession()}
 
     return sanitized;
   }
@@ -587,6 +498,7 @@ export class SubtitleStudioService {
       .from('projects')
       .update({
         subtitle_style: sanitized,
+        ...subtitleBurnInvalidation(),
         updated_at: new Date().toISOString(),
       })
       .eq('id', projectId)
@@ -626,7 +538,7 @@ export class SubtitleStudioService {
     projectId: string,
     userId: string
   ): Promise<{ message: string; exportStatus: string }> {
-    const { project } = await this.getProject(projectId, userId);
+    const { project,transcript } = await this.getProject(projectId, userId);
 
     if (!project.source_url) {
       throw new AppError('Source video is missing.', 400, 'SOURCE_VIDEO_MISSING');
@@ -637,6 +549,16 @@ export class SubtitleStudioService {
       throw new AppError('No subtitle cues found to burn into video.', 400, 'NO_SUBTITLES');
     }
 
+    if (project.subtitle_export_status === 'rendering' || (project as any).subtitle_export_run_token) {
+      return { message: 'Render is already in progress.', exportStatus: 'rendering' };
+    }
+    // Existing render readback above remains available. New burns still run
+    // inline, so refuse on the API before source HEAD/admission/worker launch.
+    if (!runsBackgroundWorkers()&&!subtitleBurnDispatchEnabled()) throw new AppError('Subtitle rendering requires an available processing worker. No new render was started.',503,'PROCESSING_DISPATCH_UNAVAILABLE');
+    if(!transcript)throw new AppError('A source-bound transcript is required before burning subtitles.',409,'TRANSCRIPT_SOURCE_REVIEW_REQUIRED');
+    await assertTranscriptReusable(transcript,project.source_url);
+    const binding=(project as any).subtitle_cues_binding;
+    if(!binding||binding.sourceUrl!==project.source_url||binding.sourceSha256!==transcript.source_binding.source_receipt.sha256)throw new AppError('Subtitle cues must be reviewed and saved for the current source before export.',409,'TRANSCRIPT_SOURCE_REVIEW_REQUIRED');
     const currentPreset = project.subtitle_style?.preset;
     if (currentPreset) {
       const entitlements = await EntitlementService.resolveUserEntitlements(userId);
@@ -649,41 +571,69 @@ export class SubtitleStudioService {
       }
     }
 
-    if (project.subtitle_export_status === 'rendering') {
-      return { message: 'Render is already in progress.', exportStatus: 'rendering' };
+
+    if(subtitleBurnDispatchEnabled()){
+      const {enqueueSubtitleBurn}=await import('../db/repositories/subtitleBurnDispatchRepository.js');
+      await enqueueSubtitleBurn(await getMongoClient(),await getMongoDb(),{userId,projectId,project});
+      return {message:'Subtitle burn queued for a processing worker.',exportStatus:'rendering'};
     }
 
-    await dataRepository
-      .from('projects')
-      .update({
-        subtitle_export_status: 'rendering',
-        subtitle_export_progress: 5,
-        subtitle_export_stage: 'initializing',
-        subtitle_export_error: null,
-        updated_at: new Date().toISOString(),
-      })
-      .eq('id', projectId)
-      .eq('user_id', userId);
-
-    this.runBurnWorker(projectId, userId).catch((err) => {
-      logger.error('Background subtitle burn failed', { projectId, userId, error: err.message });
+    const runToken=crypto.randomUUID(),identity=subtitleBurnIdentity(project);
+    const admitted=await (await getMongoDb()).collection('projects').updateOne({id:projectId,user_id:userId,
+      source_url:project.source_url,subtitle_cues:project.subtitle_cues,subtitle_style:project.subtitle_style,
+      subtitle_cues_binding:(project as any).subtitle_cues_binding??{$exists:false},
+      subtitle_export_status:{$ne:'rendering'},subtitle_export_run_token:null},{$set:{subtitle_export_status:'rendering',subtitle_export_progress:5,
+      subtitle_export_stage:'initializing',subtitle_export_error:null,subtitle_export_run_token:runToken,updated_at:new Date()}});
+    if(admitted.matchedCount!==1)throw new AppError('Subtitle settings changed or rendering is already active. Reload before exporting.',409,'SUBTITLE_EXPORT_CHANGED');
+    this.runBurnWorker(projectId,userId,runToken,identity,project).catch((err)=>{
+      logger.error('Background subtitle burn failed',{projectId,userId,error:err.message});
     });
 
     return { message: 'Subtitle burn rendering started.', exportStatus: 'rendering' };
   }
 
+  /** Opt-in durable worker. Claimed jobs are never timed out or auto-reclaimed. */
+  public static async processNextBurnJob():Promise<boolean>{
+    if(!runsBackgroundWorkers()||!subtitleBurnDispatchEnabled()||workLifecycle.isDraining()||this.burnDispatchRunning)return false;
+    // Own process-local capacity before the first database await. The startup
+    // timer is not the admission boundary: other callers share this entry.
+    this.burnDispatchRunning=true;
+    let releaseSafe=true;
+    try{return await workLifecycle.run('subtitle-burn-dispatch',async()=>{
+      const {claimCapacityBoundSubtitleBurn,executeClaimedSubtitleBurn}=await import('../db/repositories/subtitleBurnDispatchRepository.js');
+      const db=await getMongoDb(),job=await claimCapacityBoundSubtitleBurn(await getMongoClient(),db,crypto.randomUUID());
+      if(!job)return false;
+      // Once execution may begin, uncertainty quarantines this local slot.
+      // A review-required job can still own an unverified child process.
+      releaseSafe=false;
+      const processed=await executeClaimedSubtitleBurn(db,job,j=>this.runBurnWorker(j.project_id,j.user_id,j.run_token,j.identity,j.project_snapshot));
+      const terminal=await db.collection('subtitle_burn_jobs').findOne({id:job.id,worker_id:job.worker_id});
+      releaseSafe=Boolean(terminal&&['completed','failed','cancelled'].includes(terminal.status));
+      return processed;
+    });}finally{if(releaseSafe)this.burnDispatchRunning=false;}
+  }
+
   /**
    * Background execution worker for full-video subtitle burning via FFmpeg
    */
-  private static async runBurnWorker(projectId: string, userId: string): Promise<void> {
+  private static async runBurnWorker(projectId:string,userId:string,runToken:string,identity:string,project:SubtitleProjectRecord):Promise<void>{
+    let entered=false;
+    try{return await workLifecycle.run('subtitle-burn',()=>{entered=true;return this.executeBurnWorker(projectId,userId,runToken,identity,project);});}
+    catch(error){if(!entered)await (await getMongoDb()).collection('projects').updateOne({id:projectId,user_id:userId,subtitle_export_run_token:runToken},{$set:{subtitle_export_run_token:null,subtitle_export_status:'failed',subtitle_export_stage:'not_started',subtitle_export_error:'Rendering did not start. Try again when the server is available.'}});throw error;}
+  }
+  private static async executeBurnWorker(projectId: string, userId: string,runToken:string,identity:string,project:SubtitleProjectRecord): Promise<void> {
     return ownerContext.run(userId, async () => {
-      const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), `vireo-subtitles-${projectId.slice(0, 8)}-`));
-      const sourceLocalPath = path.join(tempDir, 'source.mp4');
-      const assPath = path.join(tempDir, 'subtitles.ass');
-      const outputMp4Path = path.join(tempDir, 'burned_output.mp4');
-
+      let tempDir:string|undefined,cleanupSafe=true;
       try {
-        const { project } = await this.getProject(projectId, userId);
+        // A queued snapshot is not a permanent entitlement grant. Recheck
+        // current preset access before source I/O or any child process.
+        const preset=project.subtitle_style?.preset;
+        if(preset){
+          const entitlement=await EntitlementService.resolveUserEntitlements(userId);
+          if(!EntitlementService.isPresetAllowed(entitlement,preset))throw new AppError('The saved subtitle preset is not available on your current plan.',403,'PRESET_RESTRICTED');
+        }
+        tempDir=fs.mkdtempSync(path.join(os.tmpdir(),`vireo-subtitles-${projectId.slice(0,8)}-`));
+        const sourceLocalPath=path.join(tempDir,'source.mp4'),assPath=path.join(tempDir,'subtitles.ass'),outputMp4Path=path.join(tempDir,'burned_output.mp4');
         const cues = project.subtitle_cues || [];
         const style = project.subtitle_style || {};
 
@@ -696,9 +646,12 @@ export class SubtitleStudioService {
             updated_at: new Date().toISOString(),
           })
           .eq('id', projectId)
-          .eq('user_id', userId);
+          .eq('user_id', userId)
+          .eq('subtitle_export_run_token',runToken);
 
-        await ClipRenderService.ensureSourceVideo(project.source_url, sourceLocalPath, { projectId });
+        const snapshot:{receipt?:import('../shared/sourceObjectReceipt.js').SourceObjectReceipt}={};
+        await ClipRenderService.ensureSourceVideo(project.source_url, sourceLocalPath, { projectId,snapshotOut:snapshot });
+        if(!snapshot.receipt||snapshot.receipt.sha256!==(project as any).subtitle_cues_binding?.sourceSha256)throw new AppError('Downloaded source no longer matches the subtitle cues.',409,'TRANSCRIPT_SOURCE_REVIEW_REQUIRED');
 
         // 2. Stage: Build ASS Subtitles Script
         await dataRepository
@@ -709,27 +662,32 @@ export class SubtitleStudioService {
             updated_at: new Date().toISOString(),
           })
           .eq('id', projectId)
-          .eq('user_id', userId);
+          .eq('user_id', userId)
+          .eq('subtitle_export_run_token',runToken);
 
-        const assContent = CaptionService.buildAssScript(cues, {
+        const assContent = CaptionService.buildAssScript(subtitleRenderCues(cues), {
           style: (style.preset as any) || 'hormozi',
-          position: (style.position as any) || 'bottom',
+          position: style.position === 'middle' ? 'center' : (style.position as any) || 'bottom',
           aspectRatio: '16:9',
           customConfig: {
             fontFamily: style.fontFamily,
             fontSize: style.fontSize,
+            fontWeight: typeof style.fontWeight === 'number' && Number.isFinite(style.fontWeight) ? style.fontWeight : typeof style.fontWeight === 'string' && /^[1-9]00$/.test(style.fontWeight.trim()) ? Number(style.fontWeight) : ({normal:400,regular:400,medium:600,semibold:600,bold:700,black:900} as Record<string,number>)[String(style.fontWeight).trim().toLowerCase()],
             primaryColor: style.textColor,
             highlightColor: style.highlightColor,
             strokeColor: style.strokeColor,
-            strokeWidth: style.strokeWidth,
-            boxEnabled: style.boxEnabled,
-            boxColor: style.boxColor,
-            boxOpacity: style.boxOpacity,
+            // BorderStyle 3 uses outline width as box padding, not glyph stroke.
+            strokeWidth: style.boxEnabled ? Math.min(8, Math.max(1, style.boxPadding ?? 12)) : style.strokeEnabled === false ? 0 : style.strokeWidth,
+            backgroundEnabled: style.boxEnabled,
+            backgroundColor: style.boxColor,
+            backgroundOpacity: style.boxOpacity,
             shadowEnabled: style.shadowEnabled,
             shadowColor: style.shadowColor,
             shadowDepth: style.shadowDepth,
+            shadow: typeof style.shadowDepth === 'number' && Number.isFinite(style.shadowDepth) ? style.shadowDepth : undefined,
+            shadowOpacity: typeof style.shadowOpacity === 'number' && Number.isFinite(style.shadowOpacity) ? style.shadowOpacity : undefined,
             uppercase: style.uppercase,
-            alignment: style.alignment,
+            textAlign: style.alignment,
           } as any,
           timingMode: 'word',
         });
@@ -745,11 +703,12 @@ export class SubtitleStudioService {
             updated_at: new Date().toISOString(),
           })
           .eq('id', projectId)
-          .eq('user_id', userId);
+          .eq('user_id', userId)
+          .eq('subtitle_export_run_token',runToken);
 
         const safeAss = assPath.replace(/\\/g, '/').replace(/:/g, '\\\\:');
         const watermarkRequired = await WatermarkService.shouldWatermark(userId);
-        const filterChain: string[] = [`ass=${safeAss}`];
+        const filterChain: string[] = [`ass=${safeAss}${assFontsDirArg()}`];
         if (watermarkRequired) {
           filterChain.push(WatermarkService.getFfmpegFilterString());
           logger.info(`[SubtitleStudio] Watermark enforced for user ${userId} on project ${projectId}`);
@@ -757,13 +716,13 @@ export class SubtitleStudioService {
 
         logger.info(`[SubtitleStudio] Burning subtitles with FFmpeg for project ${projectId} (watermark=${watermarkRequired})`);
 
-        await execFileAsync(
+        await supervisedExecFile(
           ffmpegBin,
           [
             '-y',
             '-i',
             sourceLocalPath,
-            '-vf',
+            '-filter_complex',
             filterChain.join(','),
             '-c:v',
             'libx264',
@@ -781,7 +740,7 @@ export class SubtitleStudioService {
             '+faststart',
             outputMp4Path,
           ],
-          { timeout: 600000, maxBuffer: 16 * 1024 * 1024 }
+          { timeoutMs: 600000, maxBuffer: 16 * 1024 * 1024 }
         );
 
         // 4. Stage: Validate Output
@@ -800,25 +759,20 @@ export class SubtitleStudioService {
             updated_at: new Date().toISOString(),
           })
           .eq('id', projectId)
-          .eq('user_id', userId);
+          .eq('user_id', userId)
+          .eq('subtitle_export_run_token',runToken);
 
         const exportKey = `users/${userId}/projects/${projectId}/subtitles/burned_${Date.now()}.mp4`;
         await uploadFile('clips', exportKey, outputMp4Path, fileSize, 'video/mp4');
 
-        // 6. Complete
-        await dataRepository
-          .from('projects')
-          .update({
-            subtitle_export_status: 'ready',
-            subtitle_export_progress: 100,
-            subtitle_export_stage: 'completed',
-            subtitle_export_path: exportKey,
-            is_watermarked: watermarkRequired,
-            subtitle_export_error: null,
-            updated_at: new Date().toISOString(),
-          })
-          .eq('id', projectId)
-          .eq('user_id', userId);
+        const {headObject}=await import('./objectStorageService.js');
+        const {sourceObjectReceiptMatches}=await import('../shared/sourceObjectReceipt.js');
+        if(!sourceObjectReceiptMatches(snapshot.receipt,project.source_url||'',await headObject('source',project.source_url||'')))throw new AppError('Source changed during subtitle rendering.',409,'TRANSCRIPT_SOURCE_REVIEW_REQUIRED');
+        // Publication is transactional with the current input identity. Edits
+        // preserve the active lease until this worker really stops.
+        const {publishSubtitleBurn}=await import('../db/repositories/subtitleBurnRepository.js');
+        const published=await publishSubtitleBurn(await getMongoClient(),await getMongoDb(),{projectId,userId,runToken,identity,exportKey,watermarkRequired,sourceReceipt:snapshot.receipt});
+        if(!published)logger.info(`[SubtitleStudio] Obsolete subtitle burn not published for ${projectId}`);
 
         logger.info(`[SubtitleStudio] Subtitle burn successfully completed for project ${projectId}`, {
           projectId,
@@ -826,6 +780,7 @@ export class SubtitleStudioService {
           sizeBytes: fileSize,
         });
       } catch (err: any) {
+        if(err?.code==='PROCESS_STOP_UNVERIFIED'){cleanupSafe=false;await (await getMongoDb()).collection('projects').updateOne({id:projectId,user_id:userId,subtitle_export_run_token:runToken},{$set:{subtitle_export_status:'failed',subtitle_export_stage:'stop_unverified',subtitle_export_error:'Rendering stop could not be verified. Retry is blocked pending review.'}});throw err;}
         logger.error(`[SubtitleStudio] Subtitle burn failed for project ${projectId}: ${err.message}`, {
           projectId,
           error: err.message,
@@ -835,15 +790,18 @@ export class SubtitleStudioService {
           .from('projects')
           .update({
             subtitle_export_status: 'failed',
+            subtitle_export_run_token:null,
             subtitle_export_stage: 'failed',
             subtitle_export_error: err.message || 'Subtitle rendering failed.',
             updated_at: new Date().toISOString(),
           })
           .eq('id', projectId)
-          .eq('user_id', userId);
+          .eq('user_id', userId)
+          .eq('subtitle_export_run_token',runToken);
       } finally {
+        if(cleanupSafe)await (await getMongoDb()).collection('projects').updateOne({id:projectId,user_id:userId,subtitle_export_run_token:runToken},{$set:{subtitle_export_run_token:null,subtitle_export_status:'failed',subtitle_export_progress:0,subtitle_export_stage:'settings_changed',subtitle_export_error:'Subtitle settings changed during rendering. Render again to export the current version.'}});
         try {
-          fs.rmSync(tempDir, { recursive: true, force: true });
+          if(cleanupSafe&&tempDir)fs.rmSync(tempDir, { recursive: true, force: true });
         } catch {}
       }
     });
@@ -857,18 +815,23 @@ export class SubtitleStudioService {
     userId: string
   ): Promise<{
     exportStatus: string;
+    status: string;
     progress: number;
     stage: string;
     error: string | null;
     downloadUrl: string | null;
     is_watermarked?: boolean;
+    retryBlocked?:boolean;
   }> {
     const { project, exportDownloadUrl } = await this.getProject(projectId, userId);
+    const status=(project as any).subtitle_export_run_token&&project.subtitle_export_status!=='rendering'?'failed':project.subtitle_export_status==='ready'&&!subtitleBurnCurrent(project)?'idle':project.subtitle_export_status || 'idle';
     return {
-      exportStatus: project.subtitle_export_status || 'idle',
+      status,
+      retryBlocked:Boolean((project as any).subtitle_export_run_token),
+      exportStatus: status,
       progress: project.subtitle_export_progress || 0,
       stage: project.subtitle_export_stage || 'idle',
-      error: project.subtitle_export_error || null,
+      error: (project as any).subtitle_export_run_token&&project.subtitle_export_status!=='rendering'?'Previous rendering is still stopping or needs review. Retry is blocked until its worker stops.':project.subtitle_export_error || null,
       downloadUrl: exportDownloadUrl,
       is_watermarked: project.is_watermarked ?? false,
     };

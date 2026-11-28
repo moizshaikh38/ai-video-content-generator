@@ -1,5 +1,15 @@
-import { isMongoConfigured, getMongoDb } from '../db/mongoClient.js';
-import { dataRepository } from '../db/repositories/dataRepository.js';
+import {withCoreSelectionStatus, withSelectionOutcomeStatus, stripSelectionInternalFields} from '../services/coreSelectionStatusService.js';
+import {coreSelectionContinuationEnabled} from '../services/runtimePolicy.js';
+import {withCoreProcessingStatus} from '../services/coreProcessingStatusService.js';
+import {coreProcessingDispatchEnabled,runsBackgroundWorkers} from '../services/runtimePolicy.js';
+import {AppError} from '../types/index.js';
+import {transcriptReviewCode} from '../shared/transcriptReviewErrors.js';
+import {insertProjectWithinQuota, projectQuotaPolicy} from '../db/repositories/projectQuotaRepository.js';
+import {workLifecycle} from '../services/queue/workLifecycle.js';
+import {assertTranscriptReusable} from '../services/transcriptSourceBindingService.js';
+import {withNewProjectFraming} from '../shared/newProjectFraming.js';
+import { isMongoConfigured, getMongoDb,getMongoClient } from '../db/mongoClient.js';
+import { dataRepository,ownerContext } from '../db/repositories/dataRepository.js';
 import { Response } from 'express';
 import crypto from 'crypto';
 import {
@@ -13,7 +23,8 @@ import { deletePrefix, projectObjectPrefix, sourceObjectKey, signSourceUpload, h
 import { UploadLifecycleService } from '../services/uploadLifecycleService.js';
 import { ProjectPosterService } from '../services/projectPosterService.js';
 import { deleteProjectRecords } from '../db/repositories/deletionRepository.js';
-import { claimProjectProcessing } from '../db/repositories/projectRepository.js';
+import { admitProjectDeletion, DELETION_MARKER_FIELD } from '../services/deletionAdmissionService.js';
+import { claimProjectProcessing,releaseUnadmittedProcessing } from '../db/repositories/projectRepository.js';
 import { UrlIngestionService } from '../services/urlIngestionService.js';
 import { registerPublicId } from '../middleware/publicIdMiddleware.js';
 import { GenreIntelligenceService } from '../services/genreIntelligenceService.js';
@@ -23,6 +34,7 @@ import { CreditWalletService } from '../services/creditWalletService.js';
 import { CreditPricingService } from '../services/billing/creditPricingService.js';
 import { logger } from '../utils/logger.js';
 import { config } from '../config/index.js';
+import { createProjectRetention } from '../shared/projectRetention.js';
 
 const ALLOWED_MIME_TYPES = [
   'video/mp4',
@@ -78,28 +90,16 @@ export const listProjects = async (req: AuthenticatedRequest, res: Response): Pr
     }
 
     const rawList = data || [];
-    // Auto-clean any failed projects so they don't clutter the user's dashboard
-    const failedList = rawList.filter(
-      (p: any) => p.video_status === 'failed' || p.status === 'failed' || p.status === 'error'
-    );
-    if (failedList.length > 0) {
-      for (const fp of failedList) {
-        try {
-          await dataRepository.from('projects').delete().eq('id', fp.id).eq('user_id', userId);
-        } catch {}
-      }
-    }
-    const cleanProjects = rawList.filter(
-      (p: any) => p.video_status !== 'failed' && p.status !== 'failed' && p.status !== 'error'
-    );
-
+    // Listing is read-only. Failed projects may contain recoverable sources/transcripts.
+    // Cleanup belongs to an explicit, separately authorized lifecycle operation.
     // Sign existing HD posters inline so the dashboard needs no extra request per card.
-    const projectsWithPosters = await Promise.all(cleanProjects.map(withPosterUrl));
+    const projected=await withCoreSelectionStatus(await getMongoDb(),userId,await withCoreProcessingStatus(await getMongoDb(),userId,rawList));
+    const projectsWithPosters = await Promise.all(projected.map((p) => withPosterUrl(stripSelectionInternalFields(p))));
 
     res.status(200).json({
       status: 'ok',
       projects: projectsWithPosters,
-      total: Math.max(0, (count ?? rawList.length) - failedList.length),
+      total: count ?? rawList.length,
       limit,
       offset,
     });
@@ -164,7 +164,9 @@ export const getProject = async (req: AuthenticatedRequest, res: Response): Prom
       return;
     }
 
-    res.status(200).json({ status: 'ok', project: await withPosterUrl(data) });
+    const [projected]=await withCoreSelectionStatus(await getMongoDb(),userId,await withCoreProcessingStatus(await getMongoDb(),userId,[data]));
+    const withOutcome = await withSelectionOutcomeStatus(await getMongoDb(), userId, projected);
+    res.status(200).json({ status: 'ok', project: await withPosterUrl(withOutcome) });
   } catch (err) {
     logger.error('Unexpected error fetching project', {
       requestId: req.requestId,
@@ -196,7 +198,7 @@ export const updateProject = async (req: AuthenticatedRequest, res: Response): P
   const { data, error } = await dataRepository.from('projects').update(updates).eq('id', projectId).select().maybeSingle();
   if (error) { res.status(503).json({ status: 'error', code: 'DATABASE_UNAVAILABLE', message: 'Project update failed.' }); return; }
   if (!data) { res.status(404).json({ status: 'error', code: 'PROJECT_NOT_FOUND', message: 'Project not found.' }); return; }
-  res.status(200).json({ status: 'ok', project: data });
+  res.status(200).json({ status: 'ok', project: stripSelectionInternalFields(data) });
 };
 
 /**
@@ -312,13 +314,14 @@ export const createProject = async (req: AuthenticatedRequest, res: Response): P
 
   const rawPreferences = req.body?.clip_preferences || req.body?.clipPreferences;
   let normalizedPreferences: ClipPreferences | undefined = undefined;
-  if (rawPreferences || notes) {
-    normalizedPreferences = GenreIntelligenceService.normalizePreferences(rawPreferences, notes);
-  }
+  normalizedPreferences = GenreIntelligenceService.normalizePreferences(withNewProjectFraming(rawPreferences||{}), notes);
 
   const internalProjectId = id || crypto.randomUUID();
+  const createdAt = new Date().toISOString();
   const projectRecord: any = {
     id: internalProjectId,
+    created_at: createdAt,
+    retention_policy: createProjectRetention(entitlements.planId, createdAt),
     user_id: userId,
     title: title.trim(),
     source_type,
@@ -329,29 +332,15 @@ export const createProject = async (req: AuthenticatedRequest, res: Response): P
   };
 
   try {
-    const { data, error } = await dataRepository
-      .from('projects')
-      .insert(projectRecord)
-      .select()
-      .single();
-
-    if (error) {
-      logger.error('Failed to create project in MongoDB', {
-        requestId: req.requestId,
-        userId,
-        error: error.message,
-      });
-      res.status(500).json({ status: 'error', code: 'DB_ERROR', message: 'Failed to create project.' });
-      return;
-    }
+    const data = await insertProjectWithinQuota(userId, projectRecord, projectQuotaPolicy(entitlements));
 
     // Register the public ID for URL-safe external references
     try {
       const publicId = await registerPublicId(internalProjectId, 'projects', userId);
-      res.status(201).json({ status: 'ok', project: { ...data, public_id: publicId } });
+      res.status(201).json({ status: 'ok', project: { ...stripSelectionInternalFields(data), public_id: publicId } });
     } catch {
       // Public ID registration is best-effort; the project is already created
-      res.status(201).json({ status: 'ok', project: data });
+      res.status(201).json({ status: 'ok', project: stripSelectionInternalFields(data) });
     }
   } catch (err) {
     logger.error('Unexpected error creating project', {
@@ -359,7 +348,9 @@ export const createProject = async (req: AuthenticatedRequest, res: Response): P
       userId,
       error: err instanceof Error ? err.message : String(err),
     });
-    res.status(500).json({ status: 'error', code: 'INTERNAL_ERROR', message: 'An unexpected error occurred.' });
+    const failure = err as any;
+    const status = failure.statusCode || 500;
+    res.status(status).json({status: 'error', code: status < 500 ? failure.code : 'INTERNAL_ERROR', message: status < 500 ? failure.message : 'An unexpected error occurred.'});
   }
 };
 
@@ -442,6 +433,8 @@ export const ingestProjectUrl = async (req: AuthenticatedRequest, res: Response)
 
     const result = await UrlIngestionService.ingestUrlToProject({
       userId,
+      creationPlanId: entitlements.planId,
+      projectQuota: projectQuotaPolicy(entitlements),
       projectId: id,
       url: url.trim(),
       title: typeof title === 'string' ? title.trim() : undefined,
@@ -450,15 +443,6 @@ export const ingestProjectUrl = async (req: AuthenticatedRequest, res: Response)
       startTimeSec: startSec,
       endTimeSec: endSec,
     });
-
-    if (rawPreferences) {
-      const normalized = GenreIntelligenceService.normalizePreferences(rawPreferences, notes);
-      await dataRepository
-        .from('projects')
-        .update({ clip_preferences: normalized })
-        .eq('id', result.projectId)
-        .eq('user_id', userId);
-    }
 
     const { data: project } = await dataRepository
       .from('projects')
@@ -469,7 +453,7 @@ export const ingestProjectUrl = async (req: AuthenticatedRequest, res: Response)
 
     res.status(201).json({
       status: 'ok',
-      project,
+      project: stripSelectionInternalFields(project),
       message: 'Video URL successfully ingested into project.',
     });
   } catch (err: any) {
@@ -484,10 +468,21 @@ export const ingestProjectUrl = async (req: AuthenticatedRequest, res: Response)
       error: message,
     });
 
+    const isExplicitUserCode = typeof err.code === 'string' && (
+      err.code.startsWith('YOUTUBE_') ||
+      err.code.startsWith('PLATFORM_IMPORT_') ||
+      err.code === 'FILE_SIZE_EXCEEDED' ||
+      err.code === 'NO_VIDEO_STREAM' ||
+      err.code === 'DURATION_EXCEEDED' ||
+      err.code === 'LIVE_SOURCE_NOT_SUPPORTED'
+    );
+    const safeCode = isExplicitUserCode ? err.code : (status >= 500 ? 'INTERNAL_ERROR' : code);
+    const safeMessage = isExplicitUserCode ? err.message : (status >= 500 ? 'Internal server error' : message);
+
     res.status(status).json({
       status: 'error',
-      code,
-      message,
+      code: safeCode,
+      message: safeMessage,
     });
   }
 }
@@ -503,7 +498,7 @@ export async function probeProjectUrl(req: AuthenticatedRequest, res: Response):
   }
 
   try {
-    const probe = await UrlIngestionService.probeUrlMetadata(url.trim());
+    const probe = await UrlIngestionService.probeUrlMetadata(url.trim(),15000,req.user?.id);
     res.status(200).json({
       status: 'ok',
       probe,
@@ -515,8 +510,8 @@ export async function probeProjectUrl(req: AuthenticatedRequest, res: Response):
     const message = err.message || 'Failed to probe video URL.';
     res.status(status).json({
       status: 'error',
-      code,
-      message,
+      code: status >= 500 ? 'INTERNAL_ERROR' : code,
+      message: status >= 500 ? 'Internal server error' : message,
     });
   }
 };
@@ -539,6 +534,9 @@ export const createProjectUploadUrl = async (req: AuthenticatedRequest, res: Res
   }
   const { data: project, error } = await dataRepository.from('projects').select('*').eq('id', projectId).maybeSingle();
   if (error || !project) { res.status(404).json({ status: 'error', code: 'PROJECT_NOT_FOUND', message: 'Project not found.' }); return; }
+  if (DELETION_MARKER_FIELD in project) {
+    res.status(409).json({status: 'error', code: 'PROJECT_DELETING', message: 'This project is being deleted.'}); return;
+  }
   if (!['uploading', 'failed'].includes(project.video_status)) {
     res.status(409).json({ status: 'error', code: 'UPLOAD_NOT_ALLOWED', message: 'Project cannot accept an upload now.' }); return;
   }
@@ -546,8 +544,8 @@ export const createProjectUploadUrl = async (req: AuthenticatedRequest, res: Res
   const expiresAt = new Date(Date.now() + 15 * 60_000);
   const uploadUrl = await signSourceUpload(key, contentType);
 
-  // Record immutable upload attempt record before writing pending session
-  const attempt = await UploadLifecycleService.recordAttempt({
+  // Admit the parent session and immutable attempt in one transaction.
+  const attempt = await UploadLifecycleService.admitAttempt({
     userId,
     projectId,
     objectKey: key,
@@ -557,11 +555,6 @@ export const createProjectUploadUrl = async (req: AuthenticatedRequest, res: Res
     expiresAt,
   });
 
-  const update = await dataRepository.from('projects').update({
-    pending_upload_key: key, pending_upload_size: size, pending_upload_mime_type: contentType,
-    pending_upload_expires_at: expiresAt, video_status: 'uploading',
-  }).eq('id', projectId);
-  if (update.error) { res.status(503).json({ status: 'error', code: 'DATABASE_UNAVAILABLE', message: 'Could not create upload session.' }); return; }
   res.status(200).json({ status: 'ok', uploadUrl, headers: { 'Content-Type': contentType }, expiresInSeconds: 900, attemptId: attempt.id, objectKey: key });
 };
 
@@ -573,13 +566,18 @@ export const confirmProjectUpload = async (req: AuthenticatedRequest, res: Respo
   const { data: project, error } = await dataRepository.from('projects').select('*').eq('id', projectId).maybeSingle();
   if (error || !project) { res.status(404).json({ status: 'error', code: 'PROJECT_NOT_FOUND', message: 'Project not found.' }); return; }
 
+  // A deleting parent must never return an idempotent upload success.
+  if (DELETION_MARKER_FIELD in project) {
+    res.status(409).json({status: 'error', code: 'PROJECT_DELETING', message: 'This project is being deleted.'}); return;
+  }
+
   // Accept optional attemptId or objectKey in request body for explicit fencing
   const { attemptId, objectKey } = req.body || {};
   const targetKey = objectKey || project.pending_upload_key;
 
   if (project.video_status === 'uploaded' && project.source_url && !project.pending_upload_key) {
     if (!targetKey || targetKey === project.source_url) {
-      res.status(200).json({ status: 'ok', project }); return;
+      res.status(200).json({ status: 'ok', project: stripSelectionInternalFields(project) }); return;
     }
   }
 
@@ -621,6 +619,7 @@ export const confirmProjectUpload = async (req: AuthenticatedRequest, res: Respo
       id: projectId,
       user_id: userId,
       pending_upload_key: project.pending_upload_key,
+      [DELETION_MARKER_FIELD]: {$exists: false},
       video_status: { $in: ['uploading', 'pending'] },
     },
     {
@@ -646,9 +645,13 @@ export const confirmProjectUpload = async (req: AuthenticatedRequest, res: Respo
       return;
     }
 
+    if (DELETION_MARKER_FIELD in currentProject) {
+      res.status(409).json({status: 'error', code: 'PROJECT_DELETING', message: 'This project is being deleted.'}); return;
+    }
+
     // Check if another request or retry already confirmed this exact key (Idempotent success)
     if (currentProject.video_status === 'uploaded' && currentProject.source_url === project.pending_upload_key) {
-      res.status(200).json({ status: 'ok', project: currentProject });
+      res.status(200).json({ status: 'ok', project: stripSelectionInternalFields(currentProject) });
       return;
     }
 
@@ -671,7 +674,7 @@ export const confirmProjectUpload = async (req: AuthenticatedRequest, res: Respo
     return;
   }
 
-  res.status(200).json({ status: 'ok', project: casResult });
+  res.status(200).json({ status: 'ok', project: stripSelectionInternalFields(casResult) });
 };
 
 export const getProjectSourcePreviewUrl = async (req: AuthenticatedRequest, res: Response): Promise<void> => {
@@ -770,6 +773,16 @@ export const deleteProject = async (req: AuthenticatedRequest, res: Response): P
       return;
     }
 
+    // Admit deletion BEFORE any storage prefix listing: the marker (project
+    // + all clips, one transaction) fences clip poster/render publication
+    // that could land after the listing. If storage cleanup fails below,
+    // marker + records stay in place and the project remains retryable.
+    const admitted = await admitProjectDeletion(userId, projectId);
+    if (!admitted) {
+      res.status(404).json({ status: 'error', code: 'NOT_FOUND', message: 'Project not found or access denied.' });
+      return;
+    }
+
     const prefix = projectObjectPrefix(userId, projectId);
     await deletePrefix('source', prefix);
     await deletePrefix('clips', prefix);
@@ -792,7 +805,8 @@ export const deleteProject = async (req: AuthenticatedRequest, res: Response): P
  * POST /api/projects/:id/process
  * Start video processing and transcription pipeline with state machine checks & recovery
  */
-export const processProject = async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+export const processProject = async (req: AuthenticatedRequest, res: Response): Promise<void> => processProjectRequest(req,res);
+async function processProjectRequest(req:AuthenticatedRequest,res:Response,queuedSource?:string):Promise<void>{
   const userId = req.user?.id;
   const projectId = req.params.id;
 
@@ -815,19 +829,6 @@ export const processProject = async (req: AuthenticatedRequest, res: Response): 
     return;
   }
 
-  const selectedProvider = (config.transcriptionProvider || 'groq').toLowerCase().trim();
-  const isProviderConfigured =
-    selectedProvider === 'openrouter' ? Boolean(config.openrouterApiKey) : Boolean(config.groqApiKey);
-
-  if (!isProviderConfigured) {
-    const keyName = selectedProvider === 'openrouter' ? 'OPENROUTER_API_KEY' : 'GROQ_API_KEY';
-    res.status(503).json({
-      status: 'error',
-      code: 'TRANSCRIPTION_PROVIDER_NOT_CONFIGURED',
-      message: `Transcription provider "${selectedProvider}" is not configured. Please set ${keyName} in server environment.`,
-    });
-    return;
-  }
 
   try {
     // 1. Fetch project and verify ownership
@@ -854,14 +855,62 @@ export const processProject = async (req: AuthenticatedRequest, res: Response): 
       return;
     }
 
+    if(queuedSource!==undefined&&(project.source_url!==queuedSource||project.deletion_started_at)){res.status(409).json({status:'error',code:'PROCESSING_ATTEMPT_CHANGED',message:'Queued source is no longer current.'});return;}
+
+    const resumeAttempt=req.headers['x-processing-attempt-id'] as string;
+    if(resumeAttempt&&isValidUUID(resumeAttempt)&&project.source_url){const {readProcessingCompletion}=await import('../services/transcription/processingCompletion.js');const done=await readProcessingCompletion(await getMongoDb(),userId,projectId,project.source_url,resumeAttempt);if(done){res.status(200).json({status:'ok',message:'Processing attempt completed.',projectId,processingAttemptId:resumeAttempt,video_status:'transcribed',completionIsCurrent:done.completionIsCurrent,credits_charged:done.settledAmount});return;}}
+
+    // Explicit reconciliation never starts work or spends another reservation.
+    // No-token claims can be fenced safely; admitted worker stop is not inferred.
+    if(req.body?.recover_only===true){
+      if(!resumeAttempt||!isValidUUID(resumeAttempt)||project.processing_attempt_id!==resumeAttempt){res.status(409).json({status:'error',code:'PROCESSING_ATTEMPT_CHANGED',message:'Recovery requires the current processing attempt.'});return;}
+      try{const reconciled=await releaseUnadmittedProcessing(userId,projectId,project.source_url,resumeAttempt);res.status(200).json({status:'ok',message:'Unstarted reservation reconciled. No new processing started.',projectId,processingAttemptId:resumeAttempt,projectChanged:reconciled.changed,video_status:reconciled.project?.video_status??null});}catch{res.status(409).json({status:'error',code:'PROCESSING_STOP_REVIEW_REQUIRED',message:'This attempt may own active work. Stop and reconcile its worker before recovery; no new processing was started.'});}return;
+    }
+
+    // Completed-attempt readback and explicit reconciliation above do not
+    // launch media work. New admission must not reserve credits in API-only
+    // mode while a durable remote processing dispatcher is not implemented.
+    if(queuedSource===undefined&&req.body?.automatic_export_one!==undefined&&(!coreProcessingDispatchEnabled()||req.body?.continue_to_selection!==true)){res.status(409).json({status:'error',code:'AUTOMATIC_EXPORT_UNAVAILABLE',message:'Automatic export requires durable processing and explicit selection continuation. No processing was started.'});return;}
+    if(queuedSource===undefined&&req.body?.continue_to_selection===true&&(!coreSelectionContinuationEnabled()||!coreProcessingDispatchEnabled())){res.status(409).json({status:'error',code:'CORE_SELECTION_CONTINUATION_UNAVAILABLE',message:'Saved automatic selection continuation is unavailable. No processing was started.'});return;}
+    if(coreProcessingDispatchEnabled()&&queuedSource===undefined){
+      if(!project.source_url||!['upload','url'].includes(project.source_type)||!['uploaded','failed','transcribed','completed'].includes(project.video_status)){
+        res.status(409).json({status:'error',code:'PROCESSING_ATTEMPT_CHANGED',message:'Project is not ready for queued processing.'});return;
+      }
+      const attemptId=resumeAttempt&&isValidUUID(resumeAttempt)?resumeAttempt:crypto.randomUUID();
+      const {enqueueCoreProcessing}=await import('../db/repositories/coreProcessingDispatchRepository.js');
+      let selectionContinuation:undefined|{customNotes?:string;preferences?:any;automaticExport?:any};
+      if(req.body?.automatic_export_one!==undefined&&(!req.body.continue_to_selection||req.body.automatic_export_one?.version!==1||req.body.automatic_export_one?.enabled!==true)){res.status(400).json({status:'error',code:'INVALID_AUTOMATIC_EXPORT',message:'Automatic export requires an explicit version1 selection request.'});return;}
+      if(req.body?.continue_to_selection===true){if(!coreSelectionContinuationEnabled()||req.headers['x-vireo-core-continuation']!=='1'||project.project_type==='subtitles'){res.status(409).json({status:'error',code:'CORE_SELECTION_CONTINUATION_UNAVAILABLE',message:'Saved automatic selection continuation is unavailable. No processing was queued.'});return;}
+       const customNotes=typeof req.body.customNotes==='string'?req.body.customNotes:undefined;selectionContinuation={customNotes,preferences:GenreIntelligenceService.normalizePreferences(req.body.clip_preferences||project.clip_preferences,customNotes)};}
+      if(req.body?.automatic_export_one){const {automaticOneExportEnabled}=await import('../services/runtimePolicy.js');const{finalSpeechAdmissionEnabled}=await import('../shared/finalSpeechAdmission.js');if(!automaticOneExportEnabled()||!finalSpeechAdmissionEnabled()||process.env.VIREO_RENDER_ADMISSION_V1!=='1'){res.status(409).json({status:'error',code:'AUTOMATIC_EXPORT_UNAVAILABLE',message:'Automatic export is unavailable. No processing was queued.'});return;}const a=req.body.automatic_export_one;if(Object.keys(a).some(k=>!['version','enabled','aspectRatio','captionsEnabled','captionStyle'].includes(k))||!['9:16','1:1','16:9'].includes(a.aspectRatio)||typeof a.captionsEnabled!=='boolean'||a.captionStyle!==undefined&&(typeof a.captionStyle!=='string'||a.captionStyle.length>100)){res.status(400).json({status:'error',code:'INVALID_AUTOMATIC_EXPORT',message:'Automatic export settings are invalid.'});return;}selectionContinuation!.automaticExport={version:1,aspectRatio:a.aspectRatio,captionsEnabled:a.captionsEnabled,...(a.captionStyle?{captionStyle:a.captionStyle}:{})};}
+      const job=await enqueueCoreProcessing(await getMongoClient(),await getMongoDb(),{userId,projectId,sourceUrl:project.source_url,attemptId,email:req.user?.email,selectionContinuation});
+      res.status(202).json({status:'ok',message:'Processing queued. No credits reserved until worker admission.',projectId,processingAttemptId:attemptId,processingJobId:job.id,video_status:project.video_status,credits_reserved:0,queued:true});return;
+    }
+    if (!runsBackgroundWorkers()) {
+      res.status(503).json({status:'error',code:'PROCESSING_DISPATCH_UNAVAILABLE',message:'Video processing requires an available processing worker. No new processing was started and no credits were reserved.'});
+      return;
+    }
+
+  const selectedProvider = (config.transcriptionProvider || 'groq').toLowerCase().trim();
+  const isProviderConfigured =
+    selectedProvider === 'openrouter' ? Boolean(config.openrouterApiKey) : Boolean(config.groqApiKey);
+
+  if (!isProviderConfigured) {
+    const keyName = selectedProvider === 'openrouter' ? 'OPENROUTER_API_KEY' : 'GROQ_API_KEY';
+    res.status(503).json({
+      status: 'error',
+      code: 'TRANSCRIPTION_PROVIDER_NOT_CONFIGURED',
+      message: `Transcription provider "${selectedProvider}" is not configured. Please set ${keyName} in server environment.`,
+    });
+    return;
+  }
+
+
     // 2. State machine & concurrency checks (H6, H9)
     const currentStatus = project.video_status;
-    const updatedAt = new Date(project.updated_at || project.created_at).getTime();
-    const staleThresholdMs = config.processingStaleMinutes * 60 * 1000;
-    const isStale = Date.now() - updatedAt > staleThresholdMs;
 
     if (currentStatus === 'processing' || currentStatus === 'transcribing') {
-      if (!isStale) {
+      {
         res.status(409).json({
           status: 'error',
           code: 'PROCESSING_ACTIVE',
@@ -871,7 +920,6 @@ export const processProject = async (req: AuthenticatedRequest, res: Response): 
         });
         return;
       }
-      logger.warn(`Project ${projectId} was stuck in '${currentStatus}' for > ${config.processingStaleMinutes}m. Allowing recovery run.`);
     } else if (!PROCESSABLE_STATUSES.includes(currentStatus as any) && currentStatus !== 'transcribed' && currentStatus !== 'completed') {
       res.status(400).json({
         status: 'error',
@@ -938,7 +986,11 @@ export const processProject = async (req: AuthenticatedRequest, res: Response): 
           user_id: userId,
         });
         if (sourceTranscript && (sourceTranscript.segments?.length || sourceTranscript.transcript_text)) {
+          await assertTranscriptReusable(sourceTranscript,project.source_url);
           // Clone transcript to this project so subsequent queries find it
+          const session=(await (await import('../db/mongoClient.js')).getMongoClient()).startSession();try{await session.withTransaction(async()=>{
+          const target=await db.collection('projects').updateOne({id:projectId,user_id:userId,source_url:project.source_url,processing_run_token:null,video_status:{$nin:['processing','transcribing']}},{$inc:{processing_write_serial:1}},{session});
+          if(target.matchedCount!==1)throw new AppError('Project changed before transcript reuse.',409,'PROCESSING_ATTEMPT_CHANGED');
           await db.collection('transcripts').updateOne(
             { project_id: projectId, user_id: userId },
             {
@@ -952,16 +1004,23 @@ export const processProject = async (req: AuthenticatedRequest, res: Response): 
                 duration_seconds: sourceTranscript.duration_seconds,
                 segments: sourceTranscript.segments,
                 words: sourceTranscript.words,
+                quality_assessment: sourceTranscript.quality_assessment,
+                transcription_provenance: sourceTranscript.transcription_provenance,
+                transcription_timing_issues: sourceTranscript.transcription_timing_issues,
+                source_binding: sourceTranscript.source_binding,
+                av_start_offset_sec: sourceTranscript.av_start_offset_sec,
                 created_at: new Date(),
                 updated_at: new Date(),
               },
             },
-            { upsert: true }
+            { upsert: true,session }
           );
+          })}finally{await session.endSession()}
           existingTranscript = sourceTranscript;
         }
       }
     }
+    if(existingTranscript)await assertTranscriptReusable(existingTranscript,project.source_url);
     const isReusedTranscript = Boolean(existingTranscript);
 
     const durationForEstimate = Number(project.duration_seconds) > 0 ? Number(project.duration_seconds) : 60;
@@ -982,6 +1041,7 @@ export const processProject = async (req: AuthenticatedRequest, res: Response): 
       ttlMinutes: 60,
       metadata: {
         projectId,
+        sourceUrl:project.source_url,
         sourceDurationSeconds: project.duration_seconds || null,
         isReusedTranscript,
       },
@@ -1029,14 +1089,14 @@ export const processProject = async (req: AuthenticatedRequest, res: Response): 
     let claimed: boolean;
     try {
       claimed = await claimProjectProcessing(userId, projectId, currentStatus,
-        new Date(project.updated_at || project.created_at));
+        new Date(project.updated_at || project.created_at),{attemptId,sourceUrl:project.source_url,previousAttemptId:(project as any).processing_attempt_id??null,previousRunToken:(project as any).processing_run_token??null});
     } catch (error) {
-      await CreditWalletService.releaseReservation(attemptId, 'Project processing claim failed');
+      await releaseUnadmittedProcessing(userId,projectId,project.source_url,attemptId).catch(()=>undefined);
       await UsageService.releaseReservation(attemptId, 'Project processing claim failed').catch(() => undefined);
       throw error;
     }
     if (!claimed) {
-      await CreditWalletService.releaseReservation(attemptId, 'Another processing run started first');
+      await releaseUnadmittedProcessing(userId,projectId,project.source_url,attemptId).catch(()=>undefined);
       await UsageService.releaseReservation(attemptId, 'Another processing run started first').catch(() => undefined);
       res.status(409).json({ status: 'error', code: 'PROCESSING_ACTIVE', message: 'Video processing has already started.' });
       return;
@@ -1044,7 +1104,11 @@ export const processProject = async (req: AuthenticatedRequest, res: Response): 
 
     // 5. Initiate processing pipeline asynchronously
     // Run pipeline in background with unique processing_attempt_id
-    processProjectVideo(projectId, userId, project.source_url, attemptId)
+    if(queuedSource!==undefined){
+      const result=await processProjectVideo(projectId,userId,project.source_url,attemptId);
+      res.status(result.status==='transcribed'?200:409).json({status:result.status==='transcribed'?'ok':'error',projectId,processingAttemptId:attemptId,video_status:result.status,...(result.reviewCode?{code:result.reviewCode}:{})});return;
+    }
+    void workLifecycle.run('project-processing-outcome',()=>processProjectVideo(projectId, userId, project.source_url, attemptId)
       .then((result) => {
         if (result.status === 'transcribed') {
           logger.info(`Background pipeline completed for project ${projectId} (attempt: ${attemptId})`, { projectId, userId });
@@ -1052,14 +1116,14 @@ export const processProject = async (req: AuthenticatedRequest, res: Response): 
           logger.warn(`Background pipeline failed for project ${projectId} (attempt: ${attemptId})`, { projectId, error: result.error });
         }
       })
-      .catch((err) => {
-        CreditWalletService.releaseReservation(attemptId, 'Processing could not start').catch(() => undefined);
-        UsageService.releaseReservation(attemptId, 'Processing could not start').catch(() => undefined);
+      .catch(async(err) => {
+        // The processing service owns release after admission. An outer duplicate
+        // rejection is not permission to release the current worker's reservation.
         logger.error(`Background pipeline unexpected error for project ${projectId} (attempt: ${attemptId})`, {
           projectId,
           error: err instanceof Error ? err.message : String(err),
         });
-      });
+      })).catch(err=>logger.error('Processing launch stopped before admission',{projectId,error:String(err)}));
 
     res.status(202).json({
       status: 'ok',
@@ -1077,13 +1141,20 @@ export const processProject = async (req: AuthenticatedRequest, res: Response): 
       error: err instanceof Error ? err.message : String(err),
     });
 
+    if((err as any)?.code==='DURABLE_WORKER_UNAVAILABLE'){res.status(503).json({status:'error',code:'DURABLE_WORKER_UNAVAILABLE',message:'A recent compatible processing worker announcement is unavailable. No new processing was queued and no credits were reserved.'});return;}
+
+    const reviewCode=transcriptReviewCode((err as any)?.code);
+    if(reviewCode){
+      res.status(409).json({status:'error',code:reviewCode,message:err instanceof Error?err.message:'Transcript and source need review before processing.'});
+      return;
+    }
     res.status(503).json({
       status: 'error',
       code: 'DATABASE_UNAVAILABLE',
       message: 'Could not start video processing. Please try again.',
     });
   }
-};
+}
 
 /**
  * GET /api/projects/:id/transcript
@@ -1267,7 +1338,7 @@ export const generateProjectContent = async (req: AuthenticatedRequest, res: Res
     res.status(500).json({
       status: 'error',
       code: 'GENERATION_FAILED',
-      message: message || 'Failed to generate content.',
+      message: 'Failed to generate content.',
     });
   }
 };
@@ -1415,6 +1486,14 @@ export const updateProjectContent = async (req: AuthenticatedRequest, res: Respo
       outputId,
       error: message,
     });
-    res.status(500).json({ status: 'error', code: 'UPDATE_FAILED', message: message || 'Failed to update output.' });
+    res.status(500).json({ status: 'error', code: 'UPDATE_FAILED', message: 'Failed to update output.' });
   }
 };
+
+/** Internal worker continuation. Not an HTTP route; no request-body bypass. */
+export async function executeQueuedProjectProcessing(job:any):Promise<{code:number;body:any}>{
+ const req={user:{id:job.user_id,email:job.email??undefined},params:{id:job.project_id},headers:{'x-processing-attempt-id':job.attempt_id},body:{}}as unknown as AuthenticatedRequest;
+ const res={code:200,body:null as any,status(n:number){this.code=n;return this;},json(value:any){this.body=value;return this;}};
+ await ownerContext.run(job.user_id,()=>processProjectRequest(req,res as unknown as Response,job.source_url));
+ return {code:res.code,body:res.body};
+}

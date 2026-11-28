@@ -124,6 +124,7 @@ const CANVAS_DIMS: Record<OutputTemplate['aspectRatio'], { width: number; height
 export function applyOutputTemplateToProject(
   project: EditorProject,
   template: OutputTemplate,
+  options?: {hookItemId?:string},
 ): EditorProject {
   const dims = CANVAS_DIMS[template.aspectRatio];
   const hookTpl = template.hook
@@ -136,7 +137,7 @@ export function applyOutputTemplateToProject(
 
   const tracks = project.tracks.map((track) => {
     if (track.type === 'TEXT') {
-      textTrackId = track.id;
+      if(!track.locked)textTrackId = track.id;
       if (
         template.hook &&
         track.items.some((i) => i.timeline_start < (template.hook!.durationSec))
@@ -147,10 +148,11 @@ export function applyOutputTemplateToProject(
     }
 
     if (track.type === 'CAPTION') {
+      if(track.locked)return track;
       return {
         ...track,
         hidden: false,
-        items: track.items.map((i) => ({
+        items: track.items.map((i) => i.locked?i:({
           ...i,
           caption: {
             cues: (i.caption as any)?.cues || [],
@@ -167,9 +169,11 @@ export function applyOutputTemplateToProject(
     }
 
     if (track.type === 'VIDEO') {
+      if(track.locked)return track;
       return {
         ...track,
         items: track.items.map((i, idx) => {
+          if(i.locked)return i;
           const item: EditorTrackItem = {
             ...i,
             layout_mode: template.framing.layoutMode,
@@ -177,6 +181,7 @@ export function applyOutputTemplateToProject(
             // templates leave it alone so the analysis keeps steering.
             ...(template.framing.cropMode
               ? {
+                  framing_window: undefined, // a fill-mode template replaces an accepted context window
                   crop_mode: template.framing.cropMode === 'blur' ? 'fit' : template.framing.cropMode,
                   crop: {
                     mode: template.framing.cropMode,
@@ -206,6 +211,7 @@ export function applyOutputTemplateToProject(
   if (hookTpl && !hookAlreadyPresent) {
     const trackId = textTrackId ?? crypto.randomUUID();
     const hookItem = createTrackItemFromTemplate(hookTpl, trackId, 0, project.canvas.duration);
+    if(options?.hookItemId)hookItem.id=options.hookItemId;
     hookItem.timeline_end = Math.min(
       project.canvas.duration,
       hookItem.timeline_start + template.hook!.durationSec,

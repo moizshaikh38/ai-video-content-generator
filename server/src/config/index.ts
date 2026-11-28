@@ -8,6 +8,8 @@ dotenv.config({ path: path.resolve(process.cwd(), '.env.local') });
 dotenv.config();
 
 export const config = {
+  // Local qualification only. No production activation until prepared/read races pass.
+  pendingHookInitialization: process.env.NODE_ENV === 'test' && process.env.VIREO_PENDING_HOOK_INITIALIZATION === '1',
   port: parseInt(process.env.PORT || '5000', 10),
   nodeEnv: process.env.NODE_ENV || 'development',
   isProduction: process.env.NODE_ENV === 'production',
@@ -65,10 +67,15 @@ export const config = {
   gameEventsAuto: process.env.GAME_EVENTS_AUTO === 'on',
   openrouterApiKey: process.env.OPENROUTER_API_KEY || '',
   openrouterTextModel: process.env.OPENROUTER_TEXT_MODEL || 'openai/gpt-4o-mini',
+  // Release gate: code-only tier policy. Remains off until quality/rollout approval.
+  tieredTranscriptionEnabled: process.env.VIREO_TIERED_TRANSCRIPTION === '1',
   transcriptionModel: process.env.TRANSCRIPTION_MODEL || 'openai/whisper-large-v3-turbo',
   groqApiKey: process.env.GROQ_API_KEY || '',
-  transcriptionProvider: process.env.TRANSCRIPTION_PROVIDER || 'groq',
+  transcriptionProvider: process.env.TRANSCRIPTION_PROVIDER || 'openrouter',
   appUrl: process.env.APP_URL || process.env.CORS_ORIGIN || 'http://localhost:5173',
+  twitchImportClientId: process.env.TWITCH_IMPORT_CLIENT_ID || '',
+  twitchImportClientSecret: process.env.TWITCH_IMPORT_CLIENT_SECRET || '',
+  twitchImportRedirectUri: process.env.TWITCH_IMPORT_REDIRECT_URI || '',
   youtubeCookiesContent: process.env.YOUTUBE_COOKIES_CONTENT || process.env.YOUTUBE_COOKIES || '',
   youtubeCookiesPath: process.env.YOUTUBE_COOKIES_PATH || '',
   youtubeProxy: process.env.YOUTUBE_PROXY || process.env.HTTP_PROXY || '',
@@ -77,13 +84,18 @@ export const config = {
   processingStaleMinutes: parseInt(process.env.PROCESSING_STALE_MINUTES || '15', 10),
   maxVideoBytes: 2 * 1024 * 1024 * 1024, // Direct R2 PUT; processing still needs local disk capacity
   defaultMonthlyQuotaMinutes: parseInt(process.env.DEFAULT_MONTHLY_QUOTA_MINUTES || '15', 10),
-  // Development / Test Account Unlimited Processing Entitlement
-  devUnlimitedUserEmail: process.env.DEV_UNLIMITED_USER_EMAIL || 'vertexdigitals07@gmail.com,moizsh786786@gmail.com',
+  // Development / Test Account Unlimited Processing Entitlement (never active in production)
+  devUnlimitedUserEmail:
+    process.env.NODE_ENV === 'production'
+      ? ''
+      : (process.env.DEV_UNLIMITED_USER_EMAIL || 'vertexdigitals07@gmail.com,moizsh786786@gmail.com'),
   // Timeouts (milliseconds)
   transcriptionTimeoutMs: parseInt(process.env.TRANSCRIPTION_TIMEOUT_MS || '120000', 10),
   contentGenerationTimeoutMs: parseInt(process.env.CONTENT_GENERATION_TIMEOUT_MS || '60000', 10),
   ffmpegTimeoutMs: parseInt(process.env.FFMPEG_TIMEOUT_MS || '180000', 10),
   clipRenderTimeoutMs: parseInt(process.env.CLIP_RENDER_TIMEOUT_MS || '300000', 10),
+  // Qualification-only, opt-in. Unsupported graphs fail instead of unsafe fallback.
+  clipRenderSliceStagingQualification: process.env.CLIP_RENDER_SLICE_STAGING_QUALIFICATION === '1',
   // Social OAuth & Encryption (Phase 9)
   socialTokenEncryptionKey:
     process.env.SOCIAL_TOKEN_ENCRYPTION_KEY ||
