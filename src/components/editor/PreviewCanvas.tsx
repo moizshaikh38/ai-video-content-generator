@@ -9,7 +9,7 @@ import {dragPlacement,placementSupported,placementPixels,materializeFit,sourcePr
 import {bareSmartSplitReviewForItem,type BareSmartSplitReview} from '../../../server/src/shared/automaticSplitEvidence';
 import{suppressStaleCaptionEmojis}from'../../../server/src/shared/sparseCaptionEmojiProject';
 import {automaticFitFocusY} from '../../../server/src/shared/automaticFitGeometry';
-import {needsAutomaticFitFallback,previewLayoutForResolvedShot,previewShotOwnedElsewhere} from '../../../server/src/shared/automaticPreviewFallback';
+import {needsAutomaticFitFallback,previewLayoutForResolvedShot,previewShotOwnedElsewhere,resolveLowConfidencePreviewFallback} from '../../../server/src/shared/automaticPreviewFallback';
 import {previewBackdropBlurPx,PREVIEW_BACKDROP_COLOR_MATRIX} from '../../../server/src/shared/blurBackdropPreview';
 import {mirrorDecodedFrames} from '../../lib/decodedFrameMirror';
 import {trackerHandoffSpec,trackerHandoffRect} from '../../../server/src/shared/trackerHandoff';
@@ -794,14 +794,19 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
     ? `${automaticLayoutLabelBase} · Review` : automaticLayoutLabelBase;
 
   // Tracking-floor fallback (mirrors the export paths): a weak dominant track
-  // with no group frame renders as the blurred fit layout, not a tight track.
-  const lowConfidenceFallback =
-    !isUsingRenderedPreview &&
-    Boolean(lowConfidenceTrack) &&
-    !baseVideoItem?.crop &&
-    !groupFitView &&
-    primaryLayoutMode === 'track' &&
-    primaryVideoCropMode === 'fill';
+  // with no group frame degrades to blurred layout at 9:16 or under 'auto',
+  // and to center cover crop for non-9:16 'genre_recommendation' / 'user'.
+  const { useBlurredFallback: lowConfidenceFallback, useAuto43Band: lowConfidenceAuto43Band } =
+    resolveLowConfidencePreviewFallback({
+      isUsingRenderedPreview,
+      lowConfidenceTrack: Boolean(lowConfidenceTrack),
+      hasManualCrop: Boolean(baseVideoItem?.crop),
+      hasGroupFitView: Boolean(groupFitView),
+      primaryLayoutMode,
+      primaryVideoCropMode,
+      aspectRatio: project.canvas.aspect_ratio,
+      layoutModeSource: (baseVideoItem as any)?.crop_config?.layout_mode_source,
+    });
 
   // Synchronize HTML video time with playhead smoothly
   useEffect(() => {
@@ -1271,6 +1276,22 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
   const isShortLandscape = typeof window !== 'undefined' && window.matchMedia('(max-height: 600px) and (max-width: 1023.9px)').matches;
   // Background panel spacing/radius: mirrors buildBackdropFitChain (inset box, rounded corners) in export.
   const backdropInset = (() => {
+    if (lowConfidenceAuto43Band && primaryLayoutMode !== 'split') {
+      const w = parseFloat(canvasDims.width);
+      const h = parseFloat(canvasDims.height);
+      const bw = Math.max(2, w);
+      const bh = Math.min(bw / FIT_BAND_ASPECT, Math.max(2, h));
+      const placeY = automaticFitFocusY(project.canvas.aspect_ratio);
+      return {
+        position: 'absolute' as const,
+        left: (w - bw) / 2,
+        top: (h - bh) * placeY,
+        width: bw,
+        height: bh,
+        overflow: 'hidden' as const,
+        objectFit: 'cover' as const,
+      };
+    }
     const mode = primaryVideoCropMode;
     // Fit band: 4:3 cover-cropped band, full canvas width (inset by spacing), centred; mirrors the band crop in buildBackdropFitChain.
     if ((mode === 'fit' || mode === 'blur') && primaryLayoutMode !== 'split' && fitBandApplies(project.canvas.aspect_ratio) && effectiveFitBand(project.canvas, baseVideoItem as any) === '4:3') {
