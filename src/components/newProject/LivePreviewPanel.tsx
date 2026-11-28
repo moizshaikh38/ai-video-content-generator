@@ -68,7 +68,7 @@ const GENRE_SCENES: Record<string, { gradient: string; line: string }> = {
 const CYCLE_MS = 4200;
 
 /** Layout mode the genre's reframe engine would produce. */
-export type PreviewLayoutMode = 'face_track' | 'split' | 'screencast' | 'gameplay' | 'blur' | 'center';
+export type PreviewLayoutMode = 'face_track' | 'track' | 'split' | 'screencast' | 'gameplay' | 'blur' | 'center';
 
 export interface LivePreviewPanelProps {
   aspectRatio: ClipAspectRatio;
@@ -196,7 +196,7 @@ export const LivePreviewPanel: React.FC<LivePreviewPanelProps> = ({
           )}
 
           {/* 4. Face track — animated face indicator moving between positions */}
-          {frame.height>200 && layoutMode === 'face_track' && (
+          {frame.height>200 && (layoutMode === 'face_track' || layoutMode === 'track') && (
             <div className="absolute inset-0 pointer-events-none" aria-hidden="true">
               <div
                 className="absolute size-10 rounded-full border-2 border-cyan-400/70 bg-cyan-400/10 flex items-center justify-center transition-all duration-[2800ms] ease-in-out"
@@ -265,7 +265,7 @@ export const LivePreviewPanel: React.FC<LivePreviewPanelProps> = ({
         </span>
         <span className="rounded-full bg-white/[0.06] px-2 py-0.5 text-[10px] font-medium text-zinc-200 flex items-center gap-0.5">
           <Camera size={9} aria-hidden="true" />
-          {layoutMode === 'gameplay' ? 'Gameplay template - review views' : layoutMode === 'split' ? 'Split view' : layoutMode === 'screencast' ? '60/40 split' : layoutMode === 'blur' ? 'Blur bg' : layoutMode === 'face_track' ? 'Face tracking' : 'Center'}
+          {layoutMode === 'gameplay' ? 'Gameplay template - review views' : layoutMode === 'split' ? 'Split view' : layoutMode === 'screencast' ? '60/40 split' : layoutMode === 'blur' ? 'Blur bg' : (layoutMode === 'face_track' || layoutMode === 'track') ? 'Face tracking' : 'Center'}
         </span>
       </div>
     </div>
