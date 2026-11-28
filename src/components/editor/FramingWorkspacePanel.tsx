@@ -22,6 +22,7 @@ interface ScreencastConfigEdit {
 
 interface FramingWorkspacePanelProps {
   contentFramingDecision?: ContentFramingDecision | null;
+  persistedLayoutMode?: string | null;
   project: EditorProject;
   showSafeGuides: boolean;
   onToggleSafeGuides: () => void;
@@ -50,6 +51,7 @@ export const FramingWorkspacePanel: React.FC<FramingWorkspacePanelProps> = ({
   onUpdateProject: _onUpdateProject,
   scenePlan = null,
   measuredCapabilities = null,
+  persistedLayoutMode = null,
 }) => {
   // Read active framing mode from video track or default to smart
   const videoTrack = project.tracks.find((t) => t.type === 'VIDEO');
@@ -62,7 +64,7 @@ export const FramingWorkspacePanel: React.FC<FramingWorkspacePanelProps> = ({
   const activeFillMode: 'fill' | 'fit' | 'blur' = videoItem?.crop?.mode
     ? (videoItem.crop.mode === 'fit' ? 'fit' : videoItem.crop.mode === 'blur' ? 'blur' : 'fill')
     : ((videoItem as any)?.crop_mode === 'fit' ? 'fit' : 'fill');
-  const activeLayoutMode = effectiveContentLayout(videoItem,contentFramingDecision);
+  const activeLayoutMode = effectiveContentLayout(videoItem,contentFramingDecision,persistedLayoutMode);
   const screencastCfg = ((videoItem as any)?.crop_config?.screencast || {}) as ScreencastConfigEdit;
   // Split speaker anchors: persisted picks win; otherwise the symmetric
   // defaults the export filter uses (EditorShell seeds measured analysis

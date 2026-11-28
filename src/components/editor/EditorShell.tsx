@@ -246,6 +246,7 @@ export const EditorShell: React.FC<EditorShellProps> = ({
     measuredCapabilities?: import('../../../server/src/shared/measuredReframeCapabilities').MeasuredReframeCapabilities|null;
     shotComposition?: Array<{start:number;end:number;kind:'group'|'solo'|'fit';split?:{speaker1X:number;speaker2X:number;dividerX:number;focusPanels?:import('../../../server/src/shared/panelLayouts').ItemPanels};windowW:number;windowH:number;keyframes:Array<{time:number;centerX:number;centerY:number}>}> | null;
     contentFramingDecision?: import('../../../server/src/shared/contentFramingDecision').ContentFramingDecision | null;
+    layoutMode?: string | null;
     bareSmartSplitReview?:import('../../../server/src/shared/automaticSplitEvidence').BareSmartSplitReview|null;
     analyzedTrimStart?: number;
     groupFrame?: {
@@ -317,6 +318,7 @@ export const EditorShell: React.FC<EditorShellProps> = ({
             shotComposition: r.shotComposition ?? null,
             measuredCapabilities: r.measuredCapabilities ?? null,
             contentFramingDecision: r.contentFramingDecision ?? null,
+            layoutMode: typeof r.layoutMode === 'string' ? r.layoutMode : null,
             bareSmartSplitReview: r.bareSmartSplitReview ?? null,
             analyzedTrimStart: Number(r.analyzedTrimStart) || 0,
             lowConfidenceTrack: Boolean(r.lowConfidenceTrack),
@@ -1918,6 +1920,7 @@ export const EditorShell: React.FC<EditorShellProps> = ({
                 };
               })()}
               contentFramingDecision={speakerSplit?.contentFramingDecision ?? null}
+              persistedLayoutMode={speakerSplit?.layoutMode ?? null}
               project={project}
               showSafeGuides={showSafeGuides}
               onToggleSafeGuides={toggleSafeGuides}
@@ -2435,6 +2438,7 @@ export const EditorShell: React.FC<EditorShellProps> = ({
         subjectSourceSize={layoutSubjectSourceSize}
         automaticSceneRanges={(speakerSplit?.shotComposition || []).map(s=>({start:s.start+compositionSourceStart,end:s.end+compositionSourceStart,label:s.split?'Auto Split':Math.abs(s.windowW*(speakerSplit?.sourceWidth||1)/(s.windowH*(speakerSplit?.sourceHeight||1))-9/16)<.01?'Auto Fill':'Auto Fit',review:Boolean((s as any).contextStatus?.startsWith('unresolved')),reason:(s as any).uncertainty}))}
         contentFramingDecision={speakerSplit?.contentFramingDecision ?? null}
+        persistedLayoutMode={speakerSplit?.layoutMode ?? null}
         subjectKeyframes={layoutSubjectKeyframes}
         height={timelineHeight}
         project={project}

@@ -55,6 +55,7 @@ interface TimelineProps {
   getCurrentSourceVersion?:()=>string|undefined;
   subjectSourceSize?: {width:number;height:number};
   contentFramingDecision?: ContentFramingDecision | null;
+  persistedLayoutMode?: string | null;
   /** Clip subject track (smart reframe keyframes, source seconds) used to seed ScreenShare/Gameplay panel framing. */
   subjectKeyframes?: Array<{ time: number; centerX: number; centerY?: number }> | null;
   project: EditorProject;
@@ -88,6 +89,7 @@ interface TimelineProps {
 export const Timeline: React.FC<TimelineProps> = ({
   project,
   contentFramingDecision = null,
+  persistedLayoutMode = null,
   automaticSceneRanges = [],
   measuredPanelChoices,
   getCurrentSourceVersion,
@@ -997,7 +999,7 @@ export const Timeline: React.FC<TimelineProps> = ({
                           <SceneLayoutBadge
                             autoAvailable={true}
                             title={autoRanges.length ? 'Override layout for this entire video item' : undefined}
-                            label={autoRanges.length ? 'Auto scenes' : readItemLayout(item)==='auto' ? 'Auto Fit · Review' : item.framing_window !== undefined ? 'Context window' : (item as any).panels ? ({ three: 'Three', four: 'Four', screenshare: 'ScreenShare', gameplay: 'Gameplay', watch_party:'Watch Party', streaming:'Streaming', game_screen_first:'Game screen first', split2: 'Split' } as any)[(item as any).panels.layout] : effectiveContentLayout(item,contentFramingDecision) === 'split' ? 'Split' : effectiveContentLayout(item,contentFramingDecision) === 'screencast' ? 'Screen + Cam' : effectiveContentLayout(item,contentFramingDecision) === 'blur' ? 'Blur' : item.crop && readItemLayout(item) === 'fit' ? 'Fit' : item.crop?.mode === 'blur' ? 'Blur' : 'Fill'}
+                            label={autoRanges.length ? 'Auto scenes' : readItemLayout(item)==='auto' ? 'Auto Fit · Review' : item.framing_window !== undefined ? 'Context window' : (item as any).panels ? ({ three: 'Three', four: 'Four', screenshare: 'ScreenShare', gameplay: 'Gameplay', watch_party:'Watch Party', streaming:'Streaming', game_screen_first:'Game screen first', split2: 'Split' } as any)[(item as any).panels.layout] : effectiveContentLayout(item,contentFramingDecision,persistedLayoutMode) === 'split' ? 'Split' : effectiveContentLayout(item,contentFramingDecision,persistedLayoutMode) === 'screencast' ? 'Screen + Cam' : effectiveContentLayout(item,contentFramingDecision,persistedLayoutMode) === 'blur' ? 'Blur' : item.crop && readItemLayout(item) === 'fit' ? 'Fit' : item.crop?.mode === 'blur' ? 'Blur' : 'Fill'}
                             current={autoRanges.length ? 'auto' : readItemLayout(item)}
                             onPick={(layout) => {
                               onCommitProject?.(project);

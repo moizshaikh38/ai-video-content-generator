@@ -1392,6 +1392,7 @@ export const getClipReframe = async (req: AuthenticatedRequest, res: Response): 
       const isAnalyzing = activeReframeAnalysisSet.has(clipId);
       res.status(200).json({
         status: isAnalyzing ? 'analyzing' : 'pending',
+        layoutMode: null,
         detectedFaceCount: 0,
         dominantTrackId: null,
         smoothedKeyframes: [],
@@ -1409,7 +1410,7 @@ export const getClipReframe = async (req: AuthenticatedRequest, res: Response): 
       let currentTranscript:unknown;
       try{const {data,error}=await dataRepository.from('transcripts').select('*').eq('project_id',track.project_id).eq('user_id',userId).maybeSingle();if(!error)currentTranscript=data;}catch{}
       if(reframeWordPreviewFreshness(track,currentTranscript)==='stale'){
-        res.status(200).json({status:track.status,isStale:true,transcriptTimingStale:true,detectedFaceCount:track.detected_face_count||0,dominantTrackId:null,smoothedKeyframes:[],analysisVersion:track.analysis_version,shotComposition:null,measuredPlanEnvelope:null,normalGamingManualEnvelope:null,adaptiveComposition:false,speaker1X:null,speaker2X:null});
+        res.status(200).json({status:track.status,layoutMode:null,isStale:true,transcriptTimingStale:true,detectedFaceCount:track.detected_face_count||0,dominantTrackId:null,smoothedKeyframes:[],analysisVersion:track.analysis_version,shotComposition:null,measuredPlanEnvelope:null,normalGamingManualEnvelope:null,adaptiveComposition:false,speaker1X:null,speaker2X:null});
         return;
       }
     }
@@ -1427,6 +1428,7 @@ export const getClipReframe = async (req: AuthenticatedRequest, res: Response): 
     // Return safe data without exposing server paths
     res.status(200).json({
       status: track.status,
+      layoutMode: track.layout_mode ?? null,
       measuredPlanEnvelope,
       normalGamingManualEnvelope:normalGamingManualEnvelope(policyClip,track),
       bareSmartSplitReview:createBareSmartSplitReview(track,Number(track.metadata?.clip_duration)||1,(t,c,d)=>SmartReframeService.explicitAutoLayoutPlan(t,c,d,policyClip?.aspect_ratio)),

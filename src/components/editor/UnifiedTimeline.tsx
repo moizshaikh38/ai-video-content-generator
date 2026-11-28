@@ -15,6 +15,7 @@ interface UnifiedTimelineProps {
   getCurrentSourceVersion?:()=>string|undefined;
   subjectSourceSize?: {width:number;height:number};
   contentFramingDecision?: ContentFramingDecision | null;
+  persistedLayoutMode?: string | null;
   subjectKeyframes?: Array<{ time: number; centerX: number; centerY?: number }> | null;
   project: EditorProject;
   clip?: RenderedClip | null;
@@ -45,6 +46,7 @@ interface UnifiedTimelineProps {
 export const UnifiedTimeline: React.FC<UnifiedTimelineProps> = ({
   project,
   contentFramingDecision = null,
+  persistedLayoutMode = null,
   automaticSceneRanges = [],
   measuredPanelChoices,
   getCurrentSourceVersion,
@@ -114,6 +116,7 @@ export const UnifiedTimeline: React.FC<UnifiedTimelineProps> = ({
             getCurrentSourceVersion={getCurrentSourceVersion}
             subjectSourceSize={subjectSourceSize}
             contentFramingDecision={contentFramingDecision}
+            persistedLayoutMode={persistedLayoutMode}
             subjectKeyframes={subjectKeyframes}
             project={project}
             clip={clip}

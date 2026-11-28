@@ -283,6 +283,7 @@ class ClipRenderService {
     adaptiveComposition?:boolean;
     measuredPlanEnvelope?:import('../../server/src/shared/previewItemAutomaticPlan').PreviewMeasuredPlanEnvelope|null;
     contentFramingDecision?: import('../../server/src/shared/contentFramingDecision').ContentFramingDecision | null;
+    layoutMode?: string | null;
     status: 'pending' | 'analyzing' | 'ready' | 'failed';
     analyzedSourcePath?: string | null;
     sourceWidth?: number | null;

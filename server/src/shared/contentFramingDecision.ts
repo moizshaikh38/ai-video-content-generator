@@ -46,11 +46,12 @@ export function chooseContentFraming(input: {
 
 /** An auto analysis may replace an auto stamp, never an explicit/legacy item
  * choice or manual crop. Kept shared so preview and controls agree. */
-export function effectiveContentLayout(item:any,decision?:ContentFramingDecision|null):string {
+export function effectiveContentLayout(item:any,decision?:ContentFramingDecision|null,persistedLayoutMode?:string|null):string {
   const stored=item?.layout_mode||'track';
-  if(!decision || decision.source!=='content_candidate')return stored;
   const crop=item?.crop?.mode;
   if(crop && crop!=='smart')return stored;
   if(item?.layout_mode && !['genre_recommendation','auto'].includes(item?.crop_config?.layout_mode_source))return stored;
-  return decision.layoutMode;
+  if(decision)return decision.source==='content_candidate'?decision.layoutMode:stored;
+  if(persistedLayoutMode)return persistedLayoutMode;
+  return stored;
 }

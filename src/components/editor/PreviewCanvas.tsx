@@ -120,6 +120,7 @@ interface PreviewCanvasProps {
    */
   speakerSplit?: {
     keyframes: Array<{ time: number; centerX: number }>;
+    layoutMode?: string | null;
     speaker1X?: number | null;
     speaker2X?: number | null;
     /** Server-computed split framing geometry (mirrors the export's zoom and
@@ -530,8 +531,8 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
   // top/bottom stack mirroring the export's buildSplitPodcastFilter.
   const primaryLayoutMode = useMemo(() => {
     if(automaticPlanReviewRequired)return 'track';
-    return previewLayoutForResolvedShot(effectiveContentLayout(baseVideoItem,contentFramingDecision),activePlanShot,Boolean(viewMode === 'export_review' && renderedPreviewUrl),previewShotOwnedElsewhere(baseVideoItem)); 
-  }, [baseVideoItem,contentFramingDecision,activePlanShot,viewMode,renderedPreviewUrl,automaticPlanReviewRequired]);
+    return previewLayoutForResolvedShot(effectiveContentLayout(baseVideoItem,contentFramingDecision,speakerSplit?.layoutMode??null),activePlanShot,Boolean(viewMode === 'export_review' && renderedPreviewUrl),previewShotOwnedElsewhere(baseVideoItem)); 
+  }, [baseVideoItem,contentFramingDecision,speakerSplit?.layoutMode,activePlanShot,viewMode,renderedPreviewUrl,automaticPlanReviewRequired]);
 
   const splitAnchors = useMemo(() => {
     const splitCfg = activePlanShot?.split || (baseVideoItem as any)?.crop_config?.split;
