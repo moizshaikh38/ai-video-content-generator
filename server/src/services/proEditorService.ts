@@ -1018,9 +1018,8 @@ export class ProEditorService {
       if(legacyFit&&ratio==='9:16')return SmartReframeService.buildShotCompositionFilter({plan:freezeAutomaticPlan(legacyFit,item.automatic_framing,reframe?.clipStartSec||0),start:sliceWindowStartClipRel,duration:sliceDuration,sourceWidth:track.source_width||1920,sourceHeight:track.source_height||1080,tag:layoutTag,canvasScale:cs});
       const legacyFallback=!userItemLayout ? legacyPolicyFallback(item.crop_config?.layoutPolicy||reframe?.cropConfig?.layoutPolicy,track,Number(track.metadata?.clip_duration)||sliceDuration) : undefined;
       if(legacyFallback&&ratio==='9:16')return buildBackdropFitChain(ratio,1,{kind:'blur',bandAspect:4/3},layoutTag,cs);
-      if (effLayout === 'blur') {
+      if (effLayout === 'blur' && ratio === '9:16') {
         return SmartReframeService.buildBlurBackgroundFilter({ canvasWidth: canvasDims(ratio, cs).width, canvasHeight: canvasDims(ratio, cs).height, tag: layoutTag });
-
       }
 
       if (effLayout === 'split' || effLayout === 'screencast') {
